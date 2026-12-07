@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
+import math
 import mimetypes
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -14,11 +17,71 @@ import unicodedata
 import tempfile
 import stat
 from pathlib import Path
-from medical_extract import strict_json, validate
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = Path("/opt/data/personal/health/health.db")
 DOCUMENT_ROOT = Path("/opt/data/personal/health/documents")
+
+
+def strict_json(text: str):
+    text = text.strip()
+    if text.startswith("```"):
+        match = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
+        if not match:
+            raise ValueError("invalid JSON fence")
+        text = match.group(1)
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("non-finite JSON number")
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def validate(payload, kind: str, allow_missing_date: bool = False):
+    if not isinstance(payload, dict):
+        raise ValueError("draft must be an object")
+    date = payload.get("report_date")
+    if date is None and allow_missing_date:
+        pass
+    elif not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise ValueError("report_date requires YYYY-MM-DD; obtain date from owner")
+    else:
+        datetime.date.fromisoformat(date)
+    for key in ("document_title", "lab_name", "doctor_name", "specialization", "source_message_id"):
+        if payload.get(key) is not None and not isinstance(payload[key], str):
+            raise ValueError(f"{key} must be text or null")
+    if kind == "doctor":
+        if not isinstance(payload.get("conclusion"), str) or not payload["conclusion"].strip():
+            raise ValueError("doctor requires non-empty conclusion")
+        return payload
+    rows = payload.get("results")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("lab requires non-empty results")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("result must be an object")
+        for key in ("parameter", "test_type"):
+            if not isinstance(row.get(key), str) or not row[key].strip():
+                raise ValueError(f"result requires {key}")
+        if row.get("unit") is not None and not isinstance(row["unit"], str):
+            raise ValueError("unit must be text")
+        for key in ("value", "ref_min", "ref_max"):
+            value = row.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)):
+                raise ValueError(f"{key} must be finite numeric or null")
+        if row.get("ref_min") is not None and row.get("ref_max") is not None and row["ref_min"] > row["ref_max"]:
+            raise ValueError("reversed reference range")
+        if not isinstance(row.get("is_critical", False), bool):
+            raise ValueError("is_critical must be boolean")
+    return payload
 
 
 def normalized_hash(payload: dict) -> str:

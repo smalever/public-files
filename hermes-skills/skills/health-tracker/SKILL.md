@@ -1,7 +1,7 @@
 ---
 name: health-tracker
 description: "Use when the owner logs or asks about health: metrics, meds, labs, doctor docs."
-version: 3.2.0
+version: 3.3.0
 author: Viktor Filatov (smalever), Hermes Agent
 license: CC-BY-4.0
 metadata:

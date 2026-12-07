@@ -2,6 +2,33 @@
   "schema_version": 1,
   "releases": [
     {
+      "id": "2026-12-07-common-skills-1",
+      "date": "2026-12-07",
+      "skills": [
+        {
+          "name": "health-tracker",
+          "version": "3.3.0",
+          "changes": "Валидация JSON-черновиков (strict_json, validate) перенесена в medical_import.py; удалён отдельный скрипт medical_extract.py с зашитой моделью; обновлены модульные тесты test_medical_pdf.py."
+        },
+        {
+          "name": "medical-import",
+          "version": "4.3.0",
+          "changes": "Упрощён маршрут распознавания медицинских PDF и фото: вместо отдельного medical_extract.py используется единый плагин telegram-multimodal (текст + маркер пути к исходнику), с резервным постраничным разбором через pdf-documents."
+        },
+        {
+          "name": "pdf-documents",
+          "version": "1.1.0",
+          "changes": "Уточнена роль навыка как резерва для локальных и не влезших в лимит плагина медицинских PDF с сохранением импорта через medical-import."
+        }
+      ],
+      "changes": [
+        "Медицинские PDF переведены с отдельного скрипта medical_extract.py и зашитой модели на общий мультимодальный маршрут (telegram-multimodal + резерв pdf-documents).",
+        "Для входящих мед-PDF из Telegram требуется плагин telegram-multimodal 2.4.0+ с поддержкой PDF и маркера пути [document '...' saved at: ...]; без него используется резерв pdf-documents.",
+        "Удаление scripts/medical_extract.py из health-tracker штатно вызывает блокировку source_deleted в skills_update.py при обновлении с 3.1.0/3.2.0 и требует ручной сверки администратором.",
+        "Публикация не означает установку у владельцев; личные данные и авторский навык songwriting исключены."
+      ]
+    },
+    {
       "id": "2026-11-13-common-skills-1",
       "date": "2026-11-13",
       "skills": [
