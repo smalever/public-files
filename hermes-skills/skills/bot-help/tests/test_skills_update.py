@@ -52,8 +52,8 @@ class SkillsUpdateTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_cmd(self, *args, offline=False, poison_boundary=False, delete_after_source=None):
-        if args[0] != "status" and "--commit" not in args:
+    def run_cmd(self, *args, offline=False, poison_boundary=False, delete_after_source=None, auto_commit=True):
+        if auto_commit and args[0] != "status" and "--commit" not in args:
             args = (*args, "--commit", "a" * 40)
         with mock.patch.dict(os.environ, self.env):
             spec = importlib.util.spec_from_file_location("updater_command_test", SCRIPT)
@@ -171,6 +171,26 @@ class SkillsUpdateTests(unittest.TestCase):
         self.run_cmd("check", "--mark")
         _, data = self.run_cmd("check")
         self.assertEqual(data["new_since_last_check"], [])
+
+    def test_mark_requires_explicit_sha_and_verified_source(self):
+        code, data = self.run_cmd("check", "--mark", auto_commit=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("Explicit --commit required", data["error"])
+        code, data = self.run_cmd("check", "--commit", "a" * 40, "--mark", offline=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("mutable/unverified", data["error"])
+        self.assertFalse(Path(self.env["BOT_HELP_STATE_DIR"]).exists())
+
+    def test_mark_refuses_pending_transaction_without_recovery(self):
+        state_dir = Path(self.env["BOT_HELP_STATE_DIR"])
+        state_dir.mkdir()
+        journal = state_dir / "transaction.json"
+        journal.write_text("not valid JSON; must not be read")
+        code, data = self.run_cmd("check", "--mark")
+        self.assertNotEqual(code, 0)
+        self.assertIn("marking news is blocked", data["error"])
+        self.assertEqual(journal.read_text(), "not valid JSON; must not be read")
+        self.assertFalse((state_dir / "state.json").exists())
 
     def test_install_requires_yes(self):
         code, data = self.run_cmd("install", "demo")

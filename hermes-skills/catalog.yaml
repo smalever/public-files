@@ -1,16 +1,16 @@
 author: Viktor Filatov
 source: https://github.com/smalever/public-files
-license: CC-BY-4.0
-updated: '2026-12-07'
+license: CC-BY-4.0 (по умолчанию; исключения указаны в навыках)
+updated: '2026-12-28'
 skills:
 - name: finance
   title: Личные финансы
   summary: Учёт расходов и доходов по счетам, несколько валют, категории, отчёты, заправки и расход топлива на 100
     км, импорт выписок Сбера и Озон Банка.
-  version: 3.2.0
+  version: 3.2.1
   created: 2026-07-26
-  updated: '2026-11-13'
-  changes: Уточнена работа в единицах валюты выбранного счёта (масштаб ×100 в SQLite), использование post-commit receipt без повторного list, добавлены штрафы ГИБДД, парковка и платные дороги в категорию auto, уточнены правила определения аптечных сетей.
+  updated: '2026-12-28'
+  changes: 'Уточнены единицы CLI: суммы передаются в валюте выбранного счёта.'
   path: skills/finance
   target: skills-custom/finance/finance
   python:
@@ -22,10 +22,10 @@ skills:
   title: Здоровье
   summary: Дневник давления, пульса, сахара, веса; схема лекарств из Obsidian и отметка приёма каждого препарата;
     справочник препаратов с исправлением опечаток; графики.
-  version: 3.3.0
+  version: 3.3.1
   created: 2026-07-26
-  updated: '2026-12-07'
-  changes: Валидация JSON-черновиков (strict_json, validate) перенесена непосредственно в medical_import.py, удалён отдельный скрипт medical_extract.py с зашитой моделью и прямым /v1beta-клиентом, обновлены модульные тесты test_medical_pdf.py.
+  updated: '2026-12-28'
+  changes: Уточнены доступ к БД только для чтения при проверках и поиск без передачи персональных данных.
   path: skills/health-tracker
   target: skills-custom/health/health-tracker
   python:
@@ -71,10 +71,10 @@ skills:
   title: Питание
   summary: Дневник питания с КБЖУ по собственному справочнику продуктов и алиасов; напоминание о лекарствах «во
     время/после еды» при записи приёма пищи.
-  version: 3.2.0
+  version: 3.2.1
   created: 2026-07-26
-  updated: '2026-11-13'
-  changes: Добавлены CLI-команды products, product-add, product-update, alias-add, alias-update, aliases с атомарными проверками, временным SQLite backup API и post-commit receipt; добавлена справка cli-safety-and-tests.md и 5 новых модульных тестов.
+  updated: '2026-12-28'
+  changes: Исключена частичная пробная запись; найденные значения и источники требуют согласования.
   path: skills/nutrition
   target: skills-custom/health/nutrition
   requires:
@@ -90,11 +90,10 @@ skills:
 - name: recipe-assistant
   title: Рецепты
   summary: 'Одно блюдо из того, что есть дома: под остаток КБЖУ на сегодня или без ограничений, если цели не заданы.'
-  version: 0.4.1
+  version: 0.4.2
   created: 2026-09-23
-  updated: '2026-10-20'
-  changes: Учёт условий еды из схемы владельца без универсальных медицинских порогов; уточнены ограничения КБЖУ
-    и способы приготовления.
+  updated: '2026-12-28'
+  changes: Внешний поиск разрешён только через настроенный SearXNG MCP.
   path: skills/recipe-assistant
   target: skills-custom/health/recipe-assistant
   requires:
@@ -151,19 +150,19 @@ skills:
 - name: ideas-inbox
   title: Идеи
   summary: Быстрая запись идеи в Obsidian по шаблону с добавлением в индекс.
-  version: 2.2.0
+  version: 2.2.1
   created: 2026-07-26
-  updated: '2026-11-13'
-  changes: Упрощена и сжата инструкция быстрой фиксации идеи (Capture first), обогащение по ссылкам выполняется после первичного сохранения.
+  updated: '2026-12-28'
+  changes: Обсуждение отделено от записи; решения и гипотезы фиксируются отдельно.
   path: skills/ideas-inbox
   target: skills-custom/notes/ideas-inbox
 - name: notes-vault
   title: Заметки
   summary: 'Правила vault владельца: структура, frontmatter, индексы, наведение порядка в заметках.'
-  version: 2.2.0
+  version: 2.2.1
   created: 2026-09-27
-  updated: '2026-11-13'
-  changes: Добавлен стандарт ведения заметок о фильмах и сериалах, уточнён отказ от избыточного повторного чтения после подтверждённой инструментом записи.
+  updated: '2026-12-28'
+  changes: Уточнены обработка авторских впечатлений и действия при отсутствии раздела.
   path: skills/notes-vault
   target: skills-custom/notes/notes-vault
   files:
@@ -172,23 +171,20 @@ skills:
 - name: web-search-fallbacks
   title: Поиск через MCP
   summary: Поиск и чтение через настроенный MCP SearXNG с бюджетами и паузами, без скрытых обходов.
-  version: 2.2.0
+  version: 2.2.1
   created: 2026-08-24
-  updated: '2026-10-20'
-  changes: 'Принципиальное изменение концепции навыка (v1.1.1 -> v2.2.0): вместо эскалации curl/browser UA fallbacks
-    при блокировках зафиксирована политика использования исключительно приватного MCP-сервера SearXNG (searxng_web_search
-    и web_url_read) с жесткими квотами символов, паузами вежливости (6 сек) и строгим запретом внешних обходов/сторонних
-    API.'
+  updated: '2026-12-28'
+  changes: Уточнено чтение публичной документации в рамках MCP и бюджета запросов.
   path: skills/web-search-fallbacks
   target: skills-custom/research/web-search-fallbacks
 - name: bot-help
   title: Справка и обновления
   summary: Справка, каталог и новости; локальные изменения блокируют обновление. Установка отдельно согласуется
     с владельцем.
-  version: 1.2.0
+  version: 1.2.1
   created: 2026-10-01
-  updated: '2026-11-13'
-  changes: Добавлены разделы по аудиту и упрощению инструкций, диагностике места на диске/медиафайлов, различению ledger и снимков Curator (skill-history-and-backups.md) и расширена самодиагностика после обновления.
+  updated: '2026-12-28'
+  changes: Отметка новостей привязана к SHA проверенного снимка и блокируется при незавершённой транзакции.
   path: skills/bot-help
   target: skills-custom/notes/bot-help
   python:
@@ -197,10 +193,10 @@ skills:
 - name: pdf-documents
   title: Подготовка PDF
   summary: Безопасная локальная подготовка PDF-документов (извлечение текста, рендер страниц в PNG для vision_analyze, лимиты и content-addressed кэш).
-  version: 1.1.0
+  version: 1.1.1
   created: 2026-10-31
-  updated: '2026-12-07'
-  changes: Уточнена роль навыка как резервного постраничного разбора для локальных медицинских PDF или при сбое/превышении лимита плагина telegram-multimodal с последующим импортом по medical-import.
+  updated: '2026-12-28'
+  changes: Уточнено, что подготовка локального PDF не выполняет OCR.
   path: skills/pdf-documents
   target: skills-custom/pdf-documents
   python:
@@ -208,3 +204,39 @@ skills:
   files:
   - from: home/python-runtime.md
     to: home/python-runtime.md
+- name: songwriting
+  title: Стихи и песни
+  summary: Редактура стихов и песенных текстов, размер, рифма, драматургия и настройки вокальной подачи.
+  version: 4.0.1
+  created: '2026-12-28'
+  updated: '2026-12-28'
+  changes: Первая общая версия с обезличенным рабочим процессом и тремя справочниками; лицензия MIT.
+  path: skills/songwriting
+  target: skills-custom/creative/songwriting
+- name: google-tasks
+  title: Google Tasks
+  summary: Просмотр, создание и завершение задач через авторизованную интеграцию Google Tasks.
+  version: 1.1.0
+  created: '2026-12-28'
+  updated: '2026-12-28'
+  changes: Публичная инструкция для подключённой интеграции без привязки к личному CLI.
+  path: skills/google-tasks
+  target: skills-custom/google-tasks
+- name: image-generation
+  title: Генерация изображений
+  summary: Создание и редактирование изображений доступным инструментом без привязки к модели.
+  version: 1.1.0
+  created: '2026-12-28'
+  updated: '2026-12-28'
+  changes: Публичная инструкция без зависимости от приватного плагина.
+  path: skills/image-generation
+  target: skills-custom/image-generation
+- name: self-employed-docs
+  title: Документы самозанятого
+  summary: Подготовка и сверка договоров, актов и счетов по предоставленным шаблонам.
+  version: 1.1.0
+  created: '2026-12-28'
+  updated: '2026-12-28'
+  changes: Обезличенная процедура подготовки документов без личных шаблонов и рендерера.
+  path: skills/self-employed-docs
+  target: skills-custom/documents/self-employed-docs

@@ -1,7 +1,7 @@
 ---
 name: health-tracker
 description: "Use when the owner logs or asks about health: metrics, meds, labs, doctor docs."
-version: 3.3.0
+version: 3.3.1
 author: Viktor Filatov (smalever), Hermes Agent
 license: CC-BY-4.0
 metadata:
@@ -142,7 +142,7 @@ $PY $CLI meds-resolve --query "магнезия"      # до 3 кандидат�
 
 ## Как отвечать на вопросы
 
-Читать `health.db` read-only, выводить кратким списком, SQL не показывать:
+Читать `health.db` read-only (URI `mode=ro`), выводить кратким списком, SQL не показывать:
 - «анализы» → `lab_results` по дате убыв., критические (`is_critical=1`) с ⚠️;
 - «что сказал врач» → `doctor_notes` (врач, дата, заключение);
 - «метрики» → `metrics ORDER BY date DESC, ts DESC` (`ts` в формате `DD.MM.YYYY` — по нему одному не сортировать);
@@ -158,7 +158,7 @@ $PY /opt/data/skills-custom/health/health-tracker/scripts/plot_health.py --metri
 
 ## Исследование новых препаратов/добавок
 
-1. Только доказательные источники (PubMed, ClinicalTrials, Cochrane, FDA/EMA, Vidal, ГРЛС) со ссылками.
+1. Только доказательные источники (PubMed, ClinicalTrials, Cochrane, FDA/EMA, Vidal, ГРЛС) со ссылками. Перед веб-поиском загрузи `web-search-fallbacks`; используй только SearXNG MCP и не передавай персональные данные.
 2. Показатели и текущую схему брать из `Цели и мониторинг.md` и `Схема препаратов.md`, не из памяти.
 3. Проверять взаимодействия с текущими препаратами и персональные риски:
    - **Фармакокинетика и ЖКТ**: оценивать влияние на моторику ЖКТ, кислотность и всасывание сопутствующих препаратов;

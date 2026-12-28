@@ -1,7 +1,7 @@
 ---
 name: recipe-assistant
 description: Use when the owner asks what to cook or requests a recipe.
-version: 0.4.1
+version: 0.4.2
 author: Viktor Filatov (smalever), Hermes Agent
 license: CC-BY-4.0
 platforms: [linux]
@@ -107,7 +107,7 @@ Helper не записывает приём пищи, но обычный `sqlit
 
 ## Интернет
 
-Интернет-поиск для рецептов разрешён. Используй `web_search` и при необходимости `web_extract`, только если:
+Интернет-поиск для рецептов разрешён. Сначала загрузи `web-search-fallbacks` и используй только поиск и чтение через SearXNG MCP, только если:
 - нужна конкретная кухня или необычное блюдо;
 - требуется проверить технологию;
 - локальных данных недостаточно.

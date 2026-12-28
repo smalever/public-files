@@ -6,8 +6,8 @@
 берутся только из архива этого commit, а не из «текущей ветки».
 
 Команды (вывод — JSON):
-  check [--mark]          новые / обновлённые / изменённые владельцем навыки и релизы;
-                          --mark запоминает дату проверки, версии каталога и ID релизов
+  check [--commit SHA --mark]  новые / обновлённые / изменённые владельцем навыки и релизы;
+                              --mark сохраняет версии и отпечатки релизов проверенного SHA
   diff NAME               unified diff: установленная версия → версия каталога
   fetch NAME              распаковать версию каталога в staging (только проверенный source)
   install NAME --commit SHA [--yes] [--from-staging]
@@ -380,12 +380,15 @@ def atomic(path, data, mode=0o600):
 
 
 @contextlib.contextmanager
-def locked():
+def locked(*, recover_pending=True):
     safe_path(STATE_DIR, "lock")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(STATE_DIR / "lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        recover()
+        if recover_pending:
+            recover()
+        elif (STATE_DIR / "transaction.json").exists():
+            raise RuntimeError("Pending crash recovery: marking news is blocked; contact the administrator")
         yield
 
 
@@ -795,6 +798,11 @@ def main(argv=None):
         parser.add_argument("--commit", help="Exact immutable 40hex commit; required for install/fetch/adopt")
     args = p.parse_args(argv)
     try:
+        if getattr(args, "mark", False):
+            if not args.commit:
+                raise RuntimeError("Explicit --commit required for --mark; use the SHA returned by check")
+            if SOURCE_DIR:
+                raise RuntimeError("BOT_HELP_SOURCE_DIR is mutable/unverified; marking news is prohibited")
         if SOURCE_DIR and args.cmd in ("install", "adopt", "fetch"):
             raise RuntimeError("BOT_HELP_SOURCE_DIR is mutable/unverified; install/adopt/fetch prohibited")
         if args.cmd in ("install", "fetch", "adopt") and not args.commit:
@@ -802,7 +810,7 @@ def main(argv=None):
         if args.cmd != "status" and getattr(args, "name", None) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.name):
             raise RuntimeError("Unsafe skill name")
         if getattr(args, "yes", False) or getattr(args, "mark", False) or args.cmd == "adopt":
-            with locked():
+            with locked(recover_pending=not getattr(args, "mark", False)):
                 args.fn(args)
         else:
             if (STATE_DIR / "transaction.json").exists():

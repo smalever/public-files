@@ -1,7 +1,7 @@
 ---
 name: ideas-inbox
 description: "Use when the owner says «запиши идею/мысль» — quick capture to /notes/Идеи."
-version: 2.2.0
+version: 2.2.1
 author: Viktor Filatov (smalever), Hermes Agent
 license: CC-BY-4.0
 metadata:
@@ -40,7 +40,7 @@ Do not use for:
 
 ## Capture first
 
-Save the raw idea and original links immediately; preserve the user's wording and use a short title (usually 2–4 words, or the user's title). Do not evaluate, prioritize or develop an implementation plan unless asked.
+Save the raw idea and original links immediately when the user asks to capture it; preserve the user's wording and use a short title (usually 2–4 words, or the user's title). If the user asks to discuss or check first, wait for permission before writing. Do not evaluate, prioritize or develop an implementation plan unless asked. When updating an idea, replace outdated text rather than appending conversation history; distinguish the user's decisions, the assistant's proposals and unverified hypotheses.
 
 If essential meaning is unclear, ask at most 1–2 short questions; if speed matters, use neutral placeholders instead of blocking capture. Link title/summary enrichment is optional and comes **after saving**, through the permitted web tools. Failed retrieval must not delay or undo capture; distinguish sourced facts from the user's idea.
 

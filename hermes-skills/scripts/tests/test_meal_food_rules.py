@@ -1,5 +1,6 @@
 import importlib.util
 import sqlite3
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -70,7 +71,7 @@ class UnsafeBackupDisabledTests(unittest.TestCase):
         """backup.py must fail-closed with admin guidance and never copy live SQLite db."""
         import subprocess
         result = subprocess.run(
-            ["/home/sma/.venv/bin/python", str(BACKUP_SCRIPT_PATH)],
+            [sys.executable, str(BACKUP_SCRIPT_PATH)],
             capture_output=True,
             text=True,
         )

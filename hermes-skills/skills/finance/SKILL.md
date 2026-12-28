@@ -1,7 +1,7 @@
 ---
 name: finance
 description: "Use when the owner logs expenses/income or asks spending stats."
-version: 3.2.0
+version: 3.2.1
 author: Viktor Filatov (smalever), Hermes Agent
 license: CC-BY-4.0
 metadata:
@@ -94,7 +94,7 @@ CLI принимает `--amount` в единицах валюты выбран�
 
 ### Добавить транзакцию
 
-Обязательные: `--amount` (рубли), `--cat`.
+Обязательные: `--amount` (единицы валюты выбранного счёта), `--cat`.
 Опциональные: `--account` (по умолчанию — из настроек), `--sign neg|pos` (по умолчанию `neg`), `--vendor`, `--note`, `--on YYYY-MM-DD`.
 
 ```bash
