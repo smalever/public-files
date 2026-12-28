@@ -1,0 +1,13 @@
+# telegram-multimodal
+
+Hermes pre-gateway-dispatch plugin for audio, image and PDF analysis. Requires a compatible Hermes gateway and plugin API, an authorized Telegram DM whose numeric `TELEGRAM_HOME_CHANNEL` equals both sender and chat ID, a configured multimodal auxiliary provider/model, and ffmpeg for audio conversion. Russian-language prompts are currently hard-coded. Missing or incompatible authorization disables plugin processing.
+
+## Data boundaries and limitations
+Audio, images, PDFs, user captions and YouTube-derived content may be transmitted to the configured model provider; provider logs, retention and cost policies apply. Telegram already receives message content. Media and transcripts can be cached locally and summaries enter conversation history. Deleting a temporary file is not secure erasure. Obtain consent before enabling. Fail-closed here covers this plugin's hook, not processing performed independently by Hermes or other plugins. Adapter sticker interception is disabled because it runs before gateway authorization; Hermes itself may still process stickers. Review and configure its behavior separately.
+
+Media reading requires OS support for descriptor-relative opens with `O_NOFOLLOW`. Keep the cache and scratch directories under gateway control. Symlinks are rejected in every component, including the cache root and its parents. Audio and images each have a separate 20 MiB total limit per message; the entire batch of that type is checked before any of it is sent. PDFs must be directly in the document cache and are limited to 20 MiB each. The plugin checks file type and reads at most the applicable limit plus one byte from the same descriptor; format signatures and provider payloads use those bytes. Audio is decoded using a private temporary copy of those bytes to retain seekable input, and the existing decoded-duration limit still applies.
+
+YouTube support is optional and relies on a separately supplied `scripts/youtube_fetch.py` and Python environment under the Hermes home; neither is included. The feature is not portable without a compatible helper and is unverified. Installing the helper is an operator opt-in: direct YouTube links in authorized owner DMs can trigger it automatically. Such a helper may contact YouTube and other services, download media and write scratch files; extracted transcripts or audio may be sent to the configured external model provider. Review the helper, its destinations and data handling before installing.
+
+## Tests
+Run `PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s . -p test_public.py -v` from this directory. Tests use synthetic inputs only; no live provider or Telegram integration is exercised.

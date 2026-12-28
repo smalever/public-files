@@ -28,7 +28,7 @@ class SkillsUpdateTests(unittest.TestCase):
         self.catalog = cat / "catalog.yaml"
         self._write_catalog("1.0.0", "2026-10-01")
         self.root.mkdir()
-        self.env = {**os.environ, "BOT_HELP_ROOT": str(self.root), "BOT_HELP_SOURCE_DIR": str(self.src),
+        self.env = {**os.environ, "HERMES_HOME": str(base / "hermes"), "BOT_HELP_ROOT": str(self.root), "BOT_HELP_SOURCE_DIR": str(self.src),
                     "BOT_HELP_STATE_DIR": str(base / "state"), "BOT_HELP_CACHE_DIR": str(base / "cache"),
                     "BOT_HELP_SHARED_FILES": "scripts/demo_helper.py"}
 
@@ -64,6 +64,8 @@ class SkillsUpdateTests(unittest.TestCase):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
             tar.add(self.src / "hermes-skills", arcname="repo-" + "a" * 40 + "/hermes-skills")
+            if (self.src / "hermes-plugins").exists():
+                tar.add(self.src / "hermes-plugins", arcname="repo-" + "a" * 40 + "/hermes-plugins")
         if module.CACHE_DIR.exists() and not offline:
             shutil.rmtree(module.CACHE_DIR / "src", ignore_errors=True)
         output = io.StringIO()
@@ -161,6 +163,57 @@ class SkillsUpdateTests(unittest.TestCase):
             self.assertNotEqual(self.run_cmd("install", "demo", "--yes")[0], 0)
         skill.write_text("---\nrequires: {python: [pyyaml]}\n---\nbody\n")
         self.assertEqual(self.run_cmd("install", "demo")[0], 0)
+
+    def test_plugin_news_uses_snapshot_and_local_manifest(self):
+        catalog = self.src / "hermes-plugins/catalog.json"
+        catalog.parent.mkdir()
+        catalog.write_text(json.dumps({"schema_version": 1, "plugins": [
+            {"name": "billing-balance", "version": "3.2.0", "changes": "Новое"},
+            {"name": "smart-image-gen", "version": "1.0.0", "changes": "Рисунки"}]}))
+        manifest = Path(self.env["HERMES_HOME"]) / "plugins/billing-balance/plugin.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('name: billing-balance\nversion: "3.1.2"\n')
+        code, result = self.run_cmd("check")
+        self.assertEqual(code, 0, result)
+        plugins = {p["name"]: p for p in result["plugins"]}
+        self.assertEqual(plugins["billing-balance"]["installed_version"], "3.1.2")
+        self.assertEqual(plugins["billing-balance"]["status"], "update_available")
+        self.assertEqual(plugins["smart-image-gen"]["status"], "not_installed")
+        self.assertTrue(plugins["billing-balance"]["is_new"])
+        self.assertEqual(self.run_cmd("check", "--mark", "--shown-plugins", result["plugin_news_token"])[0], 0)
+        self.assertFalse(self.run_cmd("check")[1]["plugins"][0]["is_new"])
+
+    def test_plugin_mark_rejects_unshown_or_changed_snapshot(self):
+        catalog = self.src / "hermes-plugins/catalog.json"
+        catalog.parent.mkdir()
+        catalog.write_text(json.dumps({"schema_version": 1, "plugins": [{"name": "quiet-session-reset", "version": "1.3.1", "changes": "A"}]}))
+        _, result = self.run_cmd("check")
+        self.assertNotEqual(self.run_cmd("check", "--mark")[0], 0)
+        catalog.write_text(catalog.read_text().replace('"A"', '"B"'))
+        self.assertNotEqual(self.run_cmd("check", "--mark", "--shown-plugins", result["plugin_news_token"])[0], 0)
+        self.assertTrue(self.run_cmd("check")[1]["plugins"][0]["is_new"])
+
+    def test_plugin_catalog_missing_and_invalid_fail_closed(self):
+        _, old = self.run_cmd("check")
+        self.assertFalse(old["plugin_catalog_present"])
+        self.assertEqual(old["plugins"], [])
+        catalog = self.src / "hermes-plugins/catalog.json"
+        catalog.parent.mkdir()
+        for payload in ({"schema_version": 2, "plugins": []},
+                        {"schema_version": 1, "plugins": [{"name": "../escape", "version": "1.0.0", "changes": "x"}]},
+                        {"schema_version": 1, "plugins": [{"name": "billing-balance", "version": "1.0.0", "changes": "x" * 2001}]}):
+            catalog.write_text(json.dumps(payload))
+            self.assertNotEqual(self.run_cmd("check", "--mark")[0], 0)
+        self.assertFalse((Path(self.env["BOT_HELP_STATE_DIR"]) / "state.json").exists())
+
+    def test_plugin_manifest_symlink_refused(self):
+        catalog = self.src / "hermes-plugins/catalog.json"
+        catalog.parent.mkdir()
+        catalog.write_text(json.dumps({"schema_version": 1, "plugins": [{"name": "telegram-multimodal", "version": "2.4.0", "changes": "x"}]}))
+        manifest = Path(self.env["HERMES_HOME"]) / "plugins/telegram-multimodal/plugin.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.symlink_to(self.catalog)
+        self.assertNotEqual(self.run_cmd("check")[0], 0)
 
     def test_check_lists_new_skill_and_mark_clears_it(self):
         code, data = self.run_cmd("check")

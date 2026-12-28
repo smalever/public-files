@@ -1,0 +1,52 @@
+import importlib.util
+import sys
+import base64
+import io
+import tempfile
+from pathlib import Path
+from unittest import TestCase, mock
+from PIL import Image
+
+spec = importlib.util.spec_from_file_location('image_safety_engine', Path(__file__).with_name('engine.py'))
+m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
+spec.loader.exec_module(m)
+
+class SafetyTests(TestCase):
+    def test_missing_file_safety_rejects_local_reference(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'image.png'
+            Image.new('RGB', (2, 2)).save(path)
+            with mock.patch.dict(sys.modules, {'agent.file_safety': None}):
+                with self.assertRaises(ValueError):
+                    m.load_reference_image(str(path))
+
+    def test_bad_endpoint_never_contacts_provider(self):
+        client = mock.Mock()
+        for url in ['http://example.test/v1', 'https://user:pass@example.test/v1', 'https://example.test/v1?x=y', 'https:///v1', 'https://example.test:bad/v1']:
+            result = m.generate_image_request(prompt='test', base_url=url, api_key='secret', client=client)
+            self.assertFalse(result['success'], url)
+            self.assertIsNone(m.fetch_available_models(url, 'secret', client=client))
+        client.post.assert_not_called()
+        client.get.assert_not_called()
+
+    def test_generation_uses_inline_data_without_fetching_returned_urls(self):
+        buf = io.BytesIO()
+        Image.new('RGB', (2, 2)).save(buf, format='PNG')
+        client = mock.Mock()
+        client.post.return_value.status_code = 200
+        client.post.return_value.headers = {}
+        client.post.return_value.json.return_value = {'data': [{'b64_json': base64.b64encode(buf.getvalue()).decode()}]}
+        with tempfile.TemporaryDirectory() as home:
+            result = m.generate_image_request(prompt='test', base_url='https://example.test/v1', api_key='secret', client=client, hermes_home=Path(home))
+            self.assertTrue(result['success'])
+            self.assertTrue(Path(result['image']).is_file())
+        client.get.assert_not_called()
+        self.assertEqual(client.post.call_args.args[0], 'https://example.test/v1/images/generations')
+
+    def test_model_list_uses_api_prefix(self):
+        client = mock.Mock()
+        client.get.return_value.status_code = 200
+        client.get.return_value.json.return_value = {'data': [{'id': 'test-model'}]}
+        self.assertEqual(m.fetch_available_models('https://example.test/v1', 'secret', client=client), {'test-model'})
+        self.assertEqual(client.get.call_args.args[0], 'https://example.test/v1/models')

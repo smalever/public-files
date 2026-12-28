@@ -1,0 +1,284 @@
+"""Hermes /balance 3.1.2: user wallet via profile:read PAT, without LLM.
+
+GET /api/user/self supplies quota and used_quota across all user keys.
+GET /api/status supplies quota_per_unit. Daily spend is not available.
+Model availability uses the model key; pricing uses the wallet profile:read PAT.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from collections.abc import Mapping
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, cast
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+logger = logging.getLogger(__name__)
+
+_PRICES_ENV = "BILLING_BALANCE_INCLUDE_PRICES"
+
+_ERROR_MESSAGES = {
+    401: "Авторизация в сервисе баланса не выполнена.",
+    403: "Доступ к кошельку запрещён: проверьте PAT и scope profile:read.",
+    503: "Сервис баланса временно недоступен. Повторите попытку позже.",
+}
+
+
+class BalanceResponseError(ValueError):
+    """Raised when New API returns an unexpected response shape."""
+
+
+class PricesUnavailableError(RuntimeError):
+    """Pricing catalog could not be loaded or validated."""
+
+
+def _root(base_url: str) -> str:
+    try:
+        if (not base_url or any(ord(c) <= 32 or ord(c) == 127 for c in base_url)
+                or any(c in base_url for c in "\\%?#")):
+            raise ValueError
+        parts = urlsplit(base_url)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or parts.password is not None or parts.path not in ("", "/")
+                or parts.query or parts.fragment or parts.port == 0
+                or parts.netloc.endswith(":")):
+            raise ValueError
+    except ValueError as error:
+        raise ValueError("BILLING_BASE_URL must be an HTTPS origin without credentials") from error
+    return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+
+
+def _number(quota: Any) -> Decimal:
+    if isinstance(quota, bool) or not isinstance(quota, (int, float, str)):
+        raise BalanceResponseError("quota must be numeric")
+    try:
+        value = Decimal(str(quota))
+    except InvalidOperation as error:
+        raise BalanceResponseError("quota is invalid") from error
+    if not value.is_finite():
+        raise BalanceResponseError("quota is not finite")
+    return value
+
+
+def _fmt(value: Decimal) -> str:
+    return f"${value.quantize(Decimal('0.01'))}"
+
+
+def _object(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, dict):
+        raise BalanceResponseError("object expected")
+    return cast(dict[str, Any], value)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get_json(url: str, key: str | None, timeout: float = 6, limit: int = 4_000_000) -> Any:
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = Request(url, headers=headers, method="GET")
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            if response.status != 200:
+                raise BalanceResponseError("unexpected HTTP status")
+            body = response.read(limit + 1)
+    except HTTPError as error:
+        raise RuntimeError(_ERROR_MESSAGES.get(error.code, _ERROR_MESSAGES[503])) from error
+    except (TimeoutError, URLError, OSError) as error:
+        raise RuntimeError(_ERROR_MESSAGES[503]) from error
+    if len(body) > limit:
+        raise BalanceResponseError("response too large")
+    try:
+        return json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BalanceResponseError("invalid JSON") from error
+
+
+def _fetch_wallet(base_url: str, pat: str) -> Mapping[str, Any]:
+    """Validate wallet and conversion rate without token statistics."""
+    root = _root(base_url)
+    wallet = _object(_get_json(f"{root}/api/user/self", pat))
+    status = _object(_get_json(f"{root}/api/status", None))
+    if wallet.get("success") is not True or status.get("success") is not True:
+        raise BalanceResponseError("wallet or status not ok")
+    data = _object(wallet.get("data"))
+    rate = _number(_object(status.get("data")).get("quota_per_unit"))
+    if rate <= 0:
+        raise BalanceResponseError("quota_per_unit must be positive")
+    used = _number(data.get("used_quota"))
+    if used < 0:
+        raise BalanceResponseError("used_quota must be nonnegative")
+    return {
+        "available": max(Decimal(0), _number(data.get("quota"))) / rate,
+        "spent_total": used / rate,
+    }
+
+
+_NUM = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_TOKEN = re.compile(rf'\s*(?P<tier>tier\(\s*"[^"\\]*"\s*,\s*)?p\s*\*\s*(?P<p>{_NUM})\s*\+\s*c\s*\*\s*(?P<c>{_NUM})\s*(?(tier)\))\s*')
+_FIXED = re.compile(
+    rf'\s*(?:fixed\(\s*(?P<direct>{_NUM})\s*\)|'
+    rf'tier\(\s*"[^"\\]*"\s*,\s*fixed\(\s*(?P<tier>{_NUM})\s*\)\s*\))\s*'
+)
+_FIXED_SUFFIX = " (фиксированная цена)"
+
+
+def _fixed_price(item: Mapping[str, Any]) -> str | None:
+    expr = item.get("billing_expr") or ""
+    if item.get("billing_mode") == "tiered_expr" or expr:
+        match = _FIXED.fullmatch(expr)
+        value = (match.group("direct") or match.group("tier")) if match else None
+    elif item.get("quota_type") == 1:
+        value = item.get("model_price")
+    else:
+        return None
+    try:
+        price = _number(value)
+    except BalanceResponseError:
+        return None
+    return format(price, "f") if price >= 0 else None
+
+
+def fetch_dynamic_prices(base_url: str, user_key: str) -> list[tuple[str, str, str, str]]:
+    """Available models with first-tier token prices or constant USD per request."""
+    root = _root(base_url)
+    try:
+        models = _object(_get_json(f"{root}/v1/models", user_key, timeout=5))
+        allowed = [m.get("id") for m in models.get("data", []) if m.get("id")]
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Failed to fetch /v1/models")
+        raise PricesUnavailableError("Тарифы временно недоступны.") from error
+    if not allowed:
+        return []
+    table: dict[str, tuple[str, str, str]] = {}
+    try:
+        pat, _ = _config()
+        if not pat:
+            raise PricesUnavailableError("Pricing PAT not configured")
+        pricing = _object(_get_json(f"{root}/api/pricing", pat, timeout=5))
+        if pricing.get("success") is False or not isinstance(pricing.get("data"), list):
+            raise PricesUnavailableError("Invalid pricing catalog")
+        for item in pricing.get("data", []):
+            expr = item.get("billing_expr") or ""
+            name = item.get("model_name")
+            token = _TOKEN.fullmatch(expr) if isinstance(expr, str) else None
+            fixed = _fixed_price(item)
+            if name and fixed is not None:
+                table[name] = (fixed, "", _FIXED_SUFFIX)
+            elif name and token:
+                suffix = " (изображения, по токенам)" if "image" in name else ""
+                table[name] = (format(Decimal(token.group('p')), 'f'), format(Decimal(token.group('c')), 'f'), suffix)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Failed to fetch New API pricing")
+        raise PricesUnavailableError("Тарифы временно недоступны.") from error
+    return [(m, *table[m]) if m in table else (m, "", "", "") for m in allowed]
+
+
+def format_prices(prices: list[tuple[str, str, str, str]]) -> list[str]:
+    def sort_key(row: tuple[str, str, str, str]) -> tuple[Any, ...]:
+        model, inp, out, _ = row
+        return (not bool(inp or out), Decimal(inp or out or '0'), Decimal(out or '0'), model.casefold())
+
+    lines = ["", "Цены моделей, USD", "Токены: вход / выход за 1 млн", "Фикс: за запрос", ""]
+    for model, inp, out, suffix in sorted(prices, key=sort_key):
+        lines.append(model)
+        if suffix == _FIXED_SUFFIX and inp:
+            lines.append(f"  ${inp} за запрос")
+        elif inp or out:
+            lines.append(f"  {inp} / {out}")
+        else:
+            lines.append("  цена в тарифе не задана")
+    return lines
+
+
+def format_balance(payload: Mapping[str, Any], prices: list[tuple[str, str, str, str]], *, with_prices: bool = False) -> str:
+    net = payload["available"]
+    lines = [
+        "Баланс (USD)",
+        f"Остаток кошелька: {_fmt(net)}",
+        f"Актуально на: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+    ]
+    if net <= 0:
+        lines.append("Пополните кошелёк: запросы к моделям будут отклонены.")
+    if with_prices:
+        lines.extend(format_prices(prices))
+    return "\n".join(lines)
+
+
+def _prices_enabled() -> bool:
+    return os.environ.get(_PRICES_ENV, "").strip().lower() == "true"
+
+
+def _config() -> tuple[str, str]:
+    return (
+        os.environ.get("NEWAPI_BALANCE_PAT", "").strip(),
+        os.environ.get("BILLING_BASE_URL", ""),
+    )
+
+
+async def fetch_balance_report() -> dict[str, str]:
+    """Validated balance snapshot for cron wrappers (no prices, no LLM).
+
+    Returns `available_to_spend` (wallet USD, str, 10 decimals, nonnegative)
+    and `formatted` (balance card).
+    Raises RuntimeError / BalanceResponseError on unavailable or invalid data.
+    """
+    key, base_url = _config()
+    if not key:
+        raise RuntimeError("Баланс недоступен: не задан NEWAPI_BALANCE_PAT")
+    try:
+        _root(base_url)
+    except ValueError as error:
+        raise RuntimeError("Баланс недоступен: проверьте BILLING_BASE_URL") from error
+    payload = await asyncio.to_thread(_fetch_wallet, base_url, key)
+    formatted = format_balance(payload, [], with_prices=False)
+    return {
+        "available_to_spend": format(payload["available"].quantize(Decimal("0.0000000001")), "f"),
+        "formatted": formatted,
+    }
+
+
+async def _handle_balance(raw_args: str) -> str:
+    if raw_args.strip():
+        return "Использование: /balance"
+    key, base_url = _config()
+    if not key:
+        return "Баланс недоступен: не задан NEWAPI_BALANCE_PAT"
+    try:
+        _root(base_url)
+    except ValueError:
+        return "Баланс недоступен: проверьте BILLING_BASE_URL"
+    try:
+        payload = await asyncio.to_thread(_fetch_wallet, base_url, key)
+        model_key = os.environ.get("NEWAPI_API_KEY", "").strip()
+        prices = []
+        if _prices_enabled() and not model_key:
+            return format_balance(payload, [], with_prices=False) + "\n\nТарифы недоступны: не задан NEWAPI_API_KEY."
+        if _prices_enabled() and model_key:
+            try:
+                prices = await asyncio.to_thread(fetch_dynamic_prices, base_url, model_key)
+            except PricesUnavailableError:
+                return format_balance(payload, [], with_prices=False) + "\n\nТарифы временно недоступны. Повторите попытку позже."
+        return format_balance(payload, prices, with_prices=_prices_enabled())
+    except RuntimeError:
+        return _ERROR_MESSAGES[503]
+    except BalanceResponseError:
+        return "Сервис баланса вернул некорректный ответ."
+
+
+def register(ctx: Any) -> None:
+    ctx.register_command(
+        "balance",
+        handler=_handle_balance,
+        description="Показать текущий баланс без обращения к LLM",
+    )

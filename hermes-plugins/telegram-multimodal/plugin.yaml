@@ -1,0 +1,7 @@
+name: telegram-multimodal
+version: "3.0.0"
+manifest_version: 2
+api_version: 1
+description: Convert authorized Telegram audio, images and PDFs to text via a configurable multimodal model, with optional YouTube support
+provides_hooks:
+  - pre_gateway_dispatch

@@ -188,6 +188,9 @@ def source_tree(commit):
             safe_path(fresh, str(f.relative_to(fresh)))
             if f.is_file():
                 approved[str(f.relative_to(fresh))] = f.read_bytes()
+        plugin_catalog = safe_path(top, "hermes-plugins/catalog.json")
+        if plugin_catalog.is_file():
+            approved["@plugins/catalog.json"] = plugin_catalog.read_bytes()
         if root.exists():
             def inventory(directory):
                 result = {}
@@ -523,6 +526,62 @@ def local_changes(entry_state):
     return changed
 
 
+PLUGIN_NAMES = frozenset({"billing-balance", "quiet-session-reset", "smart-image-gen", "telegram-multimodal"})
+PLUGIN_LIMIT = 65536
+HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+
+
+def plugin_news(tree, state):
+    snapshot = SOURCE_BYTES.get(str(tree))
+    if snapshot is not None:
+        raw = snapshot.get("@plugins/catalog.json")
+    elif SOURCE_DIR:
+        path = safe_path(Path(SOURCE_DIR), "hermes-plugins/catalog.json")
+        raw = path.read_bytes() if path.is_file() and path.stat().st_size <= PLUGIN_LIMIT else None
+        if path.is_file() and raw is None:
+            raise RuntimeError("Plugin catalog too large")
+    else:
+        raise RuntimeError("No verified source snapshot")
+    if raw is None:
+        return [], False
+    if len(raw) > PLUGIN_LIMIT:
+        raise RuntimeError("Plugin catalog too large")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1 or not isinstance(data.get("plugins"), list) or len(data["plugins"]) > 4:
+        raise RuntimeError("Invalid plugin catalog schema")
+    def version_key(value):
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", value):
+            raise RuntimeError("Invalid plugin version")
+        return tuple(map(int, value.split(".")))
+    result, seen = [], set()
+    known = state.get("known_plugins") or {}
+    home = HERMES_HOME
+    for entry in data["plugins"]:
+        if not isinstance(entry, dict) or set(entry) != {"name", "version", "changes"}:
+            raise RuntimeError("Invalid plugin entry")
+        name, version, changes = entry["name"], entry["version"], entry["changes"]
+        if not isinstance(name, str) or name not in PLUGIN_NAMES or name in seen or not isinstance(version, str) or len(version) > 64 or not isinstance(changes, str) or len(changes) > 2000:
+            raise RuntimeError("Invalid plugin data")
+        seen.add(name)
+        available_version = version_key(version)
+        manifest = safe_path(home, f"plugins/{name}/plugin.yaml")
+        installed_version = None
+        status = "not_installed"
+        if manifest.exists():
+            if not manifest.is_file() or manifest.stat().st_size > PLUGIN_LIMIT:
+                raise RuntimeError("Invalid plugin manifest")
+            local = yaml.safe_load(manifest.read_bytes())
+            if not isinstance(local, dict) or local.get("name") != name or not isinstance(local.get("version"), str) or len(local["version"]) > 64:
+                raise RuntimeError("Invalid plugin manifest")
+            installed_version = local["version"]
+            installed = version_key(installed_version)
+            status = "update_available" if installed < available_version else "installed" if installed == available_version else "installed_newer"
+        fingerprint = hashlib.sha256(json.dumps(entry, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        result.append({**entry, "status": status, "installed_version": installed_version,
+                       "is_new": known.get(name) != fingerprint, "_fingerprint": fingerprint})
+    return result, True
+
+
 # ── Команды ─────────────────────────────────────────────────────────
 
 def cmd_check(args):
@@ -606,15 +665,23 @@ def cmd_check(args):
             rel_entry["_fingerprint"] = fingerprint
             releases.append(rel_entry)
 
+    plugins, has_plugins = plugin_news(tree, state)
+    plugin_token = hashlib.sha256(json.dumps({"commit": commit, "plugins": plugins}, ensure_ascii=False, sort_keys=True).encode()).hexdigest() if has_plugins else None
+    if args.mark and has_plugins and args.shown_plugins != plugin_token:
+        raise RuntimeError("Plugin news must be shown from this exact check before marking")
     result = {"repo": REPO, "commit": commit, "cache_writes_possible": not bool(SOURCE_DIR), "last_checked": last,
               "new_since_last_check": new, "updates": updated,
               "not_installed": available, "modified_by_owner": modified,
+              "plugins": [{k: v for k, v in p.items() if k != "_fingerprint"} for p in plugins],
+              "plugin_catalog_present": has_plugins, "plugin_news_token": plugin_token,
               "releases": [{k: v for k, v in r.items() if k != "_fingerprint"} for r in releases]}
     if args.mark:
         state["last_checked"] = now_iso()
         state["last_seen_commit"] = commit
         state["known"] = {n: str(e.get("version")) for n, e in items.items()}
         state["known_releases"] = {r["id"]: r["_fingerprint"] for r in releases if "_fingerprint" in r}
+        if has_plugins:
+            state["known_plugins"] = {p["name"]: p["_fingerprint"] for p in plugins}
         save_state(state)
         result["marked"] = state["last_checked"]
     out(result)
@@ -786,7 +853,7 @@ def cmd_status(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check"); c.add_argument("--mark", action="store_true"); c.set_defaults(fn=cmd_check)
+    c = sub.add_parser("check"); c.add_argument("--mark", action="store_true"); c.add_argument("--shown-plugins"); c.set_defaults(fn=cmd_check)
     d = sub.add_parser("diff"); d.add_argument("name"); d.set_defaults(fn=cmd_diff)
     f = sub.add_parser("fetch"); f.add_argument("name"); f.set_defaults(fn=cmd_fetch)
     i = sub.add_parser("install"); i.add_argument("name")
