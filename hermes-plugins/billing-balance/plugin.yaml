@@ -1,5 +1,5 @@
 name: billing-balance
-version: "3.2.0"
+version: "3.2.2"
 description: Deterministic /balance from New API user wallet without LLM fallthrough
 requires_env:
   - name: NEWAPI_BALANCE_PAT

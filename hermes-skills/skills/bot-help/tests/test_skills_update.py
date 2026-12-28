@@ -15,6 +15,32 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "skills_update.py"
 
 
 class SkillsUpdateTests(unittest.TestCase):
+    def test_readonly_check_inspects_non_allowlisted_manifest_without_authorizing_writes(self):
+        import hashlib
+        self.env["BOT_HELP_SHARED_FILES"] = ""
+        f = self.root / "scripts/custom.py"
+        f.parent.mkdir(parents=True)
+        f.write_text("changed")
+        state_dir = Path(self.env["BOT_HELP_STATE_DIR"])
+        state_dir.mkdir()
+        state = {"installed": {"demo": {"version": "1.0.0", "files": {"scripts/custom.py": hashlib.sha256(b"old").hexdigest()}}}}
+        (state_dir / "state.json").write_text(json.dumps(state))
+        code, data = self.run_cmd("check")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["modified_by_owner"][0]["files"][0]["file"], "scripts/custom.py")
+        code, data = self.run_cmd("check", "--mark")
+        self.assertNotEqual(code, 0, data)
+        self.assertEqual(json.loads((state_dir / "state.json").read_text()), state)
+        self.assertNotEqual(self.run_cmd("install", "demo", "--yes")[0], 0)
+        self.assertEqual(f.read_text(), "changed")
+
+    def test_check_rejects_unsafe_catalog_destinations(self):
+        for path in ("../escape", "personal/private", "scripts//file", "scripts/../../escape"):
+            self._write_catalog("1.0.0", "2026-10-01")
+            self.catalog.write_text(self.catalog.read_text().replace("to: scripts/demo_helper.py", "to: " + path))
+            code, data = self.run_cmd("check")
+            self.assertNotEqual(code, 0, (path, data))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)

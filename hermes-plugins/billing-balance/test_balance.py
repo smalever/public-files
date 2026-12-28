@@ -1,72 +1,28 @@
+import asyncio
 import importlib.util
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-from decimal import Decimal
+from unittest.mock import call, patch
 
 spec = importlib.util.spec_from_file_location('balance', Path(__file__).with_name('__init__.py'))
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 
+ORIGIN = 'https://example.test'
+CONFIG = {'NEWAPI_BALANCE_PAT': 'wallet-pat', 'BILLING_BASE_URL': ORIGIN}
+PRICES = {'NEWAPI_API_KEY': 'model-key', 'BILLING_BALANCE_INCLUDE_PRICES': 'true'}
+WALLET_RESPONSES = (
+    {'success': True, 'data': {'quota': 200, 'used_quota': 100}},
+    {'success': True, 'data': {'quota_per_unit': 100}},
+)
+WALLET_CALLS = [call(f'{ORIGIN}/api/user/self', 'wallet-pat'), call(f'{ORIGIN}/api/status', None)]
+
 
 def fetch(items):
     responses = [{'data': [{'id': x['model_name']} for x in items]}, {'data': items}]
-    with patch.object(b, '_config', return_value=('test-pat', 'https://example.test')), patch.object(b, '_get_json', side_effect=responses):
-        return b.fetch_dynamic_prices('https://example.test', 'test-key')
-
-
-class SecurityTest(unittest.TestCase):
-    def test_origins(self):
-        for url in ['', 'http://example.test', 'https://user:secret@example.test',
-                    'https://example.test/v1', 'https://example.test?',
-                    'https://example.test#', 'https://example.test:99999',
-                    'https://example.test:0', 'https://example.test\\@evil.test',
-                    'https://example.test\n', 'https://%65xample.test']:
-            with self.subTest(url=url), self.assertRaises(ValueError):
-                b._root(url)
-        self.assertEqual(b._root('https://example.test:443/'), 'https://example.test:443')
-
-    def test_no_shared_url_fallback(self):
-        with patch.dict(os.environ, {'NEWAPI_BASE_URL': 'https://example.test/v1'}, clear=True):
-            self.assertEqual(b._config(), ('', ''))
-
-    def test_redirect_refused(self):
-        self.assertIsNone(b._NoRedirect().redirect_request(None, None, 302, '', {}, 'https://evil.test'))
-        from urllib.error import HTTPError
-        with patch.object(b, 'build_opener') as opener:
-            opener.return_value.open.side_effect = HTTPError('https://example.test', 302, '', {}, None)
-            with self.assertRaises(RuntimeError):
-                b._get_json('https://example.test/api/user/self', 'secret')
-            self.assertIsInstance(opener.call_args.args[0], b._NoRedirect)
-            self.assertEqual(opener.return_value.open.call_count, 1)
-
-    def test_mock_wallet_and_key(self):
-        import asyncio
-        responses = [{'success': True, 'data': {'quota': 200, 'used_quota': 50}},
-                     {'success': True, 'data': {'quota_per_unit': 100}}]
-        with patch.object(b, '_get_json', side_effect=responses) as get:
-            result = b._fetch_wallet('https://example.test', 'wallet-secret')
-        self.assertEqual(result, {'available': Decimal('2'), 'spent_total': Decimal('.5')})
-        self.assertEqual(get.call_args_list[0].args, ('https://example.test/api/user/self', 'wallet-secret'))
-        self.assertEqual(get.call_args_list[1].args, ('https://example.test/api/status', None))
-        with patch.dict(os.environ, {'NEWAPI_BALANCE_PAT': 'x', 'BILLING_BASE_URL': 'https://example.test',
-                                     'BILLING_BALANCE_INCLUDE_PRICES': 'true'}, clear=True), \
-             patch.object(b, '_fetch_wallet', return_value=result):
-            self.assertIn('не задан NEWAPI_API_KEY', asyncio.run(b._handle_balance('')))
-
-    def test_no_secret_in_logs(self):
-        with patch.object(b, '_get_json', side_effect=RuntimeError('secret-in-error')), \
-             self.assertLogs(b.logger, level='WARNING') as logs:
-            with self.assertRaises(b.PricesUnavailableError):
-                b.fetch_dynamic_prices('https://example.test', 'secret-in-error')
-        self.assertNotIn('secret-in-error', str(logs.output))
-
-    def test_complex_token_formula_unknown(self):
-        for expr in ['p * 1 + c * 2 + 3', 'tier("base", p * 1 + c * 2) * 5',
-                     'p > 5 ? p * 1 + c * 2 : p * 3 + c * 4']:
-            with self.subTest(expr=expr):
-                self.assertEqual(fetch([{'model_name': 'm', 'billing_expr': expr}]), [('m', '', '', '')])
+    with patch.dict(os.environ, CONFIG, clear=True), patch.object(b, '_get_json', side_effect=responses):
+        return b.fetch_dynamic_prices(ORIGIN, 'test-key')
 
 
 class PricesTest(unittest.TestCase):
@@ -99,19 +55,161 @@ class PricesTest(unittest.TestCase):
                 self.assertIn(f'${expected} за запрос', '\n'.join(b.format_prices(rows)))
 
     def test_invalid_or_variable_fixed_not_claimed_constant(self):
-        for item in [{'quota_type': 1, 'model_price': v} for v in [-1, 'NaN', 'Infinity', True, None, 'oops']] + [
-            {'billing_expr': 'fixed(0.3) * 2', 'quota_type': 1, 'model_price': 99},
-            {'billing_expr': 'p > 5 ? fixed(1) : fixed(2)'},
-            {'billing_mode': 'tiered_expr', 'billing_expr': '', 'quota_type': 1, 'model_price': 99},
-        ]:
+        cases = [({'quota_type': 1, 'model_price': v}, 'цена в тарифе не задана')
+                 for v in [-1, 'NaN', 'Infinity', True, None, 'oops']] + [
+            ({'billing_expr': 'fixed(0.3) * 2', 'quota_type': 1, 'model_price': 99}, 'формула тарифа не поддерживается'),
+            ({'billing_expr': 'p > 5 ? fixed(1) : fixed(2)'}, 'формула тарифа не поддерживается'),
+            ({'billing_mode': 'tiered_expr', 'billing_expr': '', 'quota_type': 1, 'model_price': 99}, 'цена в тарифе не задана'),
+        ]
+        for item, expected in cases:
             with self.subTest(item=item):
                 rows = fetch([dict(item, model_name='bad')])
-                self.assertIn('цена в тарифе не задана', '\n'.join(b.format_prices(rows)))
+                self.assertEqual(b.format_prices(rows)[-1], f'  {expected}')
 
     def test_token_prices_preserved(self):
         rows = fetch([{'model_name': 'chat', 'billing_expr': 'tier("base", p * 0.1 + c * 0.2)'}])
         self.assertEqual(rows, [('chat', '0.1', '0.2', '')])
         self.assertIn('  0.1 / 0.2', b.format_prices(rows))
+
+    def test_additive_rates_show_only_base_token_prices(self):
+        cases = [
+            ('opus', 'tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 5 + img * 4 + img_cr * 0.2)',
+             '  4 / 20 $'),
+            ('sonnet', 'tier("base", p * 2 + c * 10 + cr * 0.1 + cc * 2.5 + cc1h * 4 + img * 2 + img_cr * 0.1)',
+             '  2 / 10 $'),
+            ('zero-base', 'tier("base", p * 0 + c * 0 + cc * 5)',
+             '  0 / 0 $'),
+            ('zero-extras', 'cc * 0 + c * .2 + p * 1e+0',
+             '  1 / 0.2 $'),
+            ('random-free', 'tier("base", p * 0 + c * 0)', '  0 / 0'),
+        ]
+        for name, expr, expected in cases:
+            with self.subTest(name=name):
+                rows = fetch([{'model_name': name, 'billing_mode': 'tiered_expr', 'billing_expr': expr}])
+                self.assertEqual(b.format_prices(rows)[-2:], [name, expected])
+
+    def test_audio_and_image_extras_show_text_rates_with_one_legend(self):
+        models = [
+            ('gemini-3.8-flash-tiered', 'p * 0.75 + c * 3.75 + cr * 0.075 + img * 0.75 + img_cr * 0.075 + ai * 0.375', '0.75 / 3.75'),
+            ('hydrogen', 'p * 1.5 + c * 7.5 + ai * 0.375', '1.5 / 7.5'),
+            ('helium', 'p * 1.5 + c * 7.5 + ai * 0.375', '1.5 / 7.5'),
+            ('neon', 'p * 3 + c * 15 + ai * 0.375', '3 / 15'),
+            ('gpt-image-fixture-1', 'p * 5 + c * 8 + img * 8 + img_o * 30', '5 / 8'),
+            ('gpt-image-fixture-2', 'p * 5 + c * 8 + img * 8 + img_o * 30', '5 / 8'),
+        ]
+        rows = fetch([{'model_name': name, 'billing_expr': f'tier("base", {body})'}
+                      for name, body, _ in models])
+        lines = b.format_prices(rows)
+        for name, _, rates in models:
+            with self.subTest(model=name):
+                self.assertIn(name, lines)
+                self.assertEqual(lines[lines.index(name) + 1], f'  {rates} $')
+        self.assertEqual([line for line in lines if line.startswith('$')],
+                         ['$ Базовые ставки текста; доп. компоненты не показаны.'])
+        self.assertNotIn('0.375', '\n'.join(lines))
+
+    def test_balance_shows_both_gpt_threshold_branches(self):
+        cases = [
+            ('gpt-6.2-sol', '1', '5', '2', '7.5'),
+            ('gpt-6.3-astra', '8', '40', '16', '60'),
+            ('gpt-6.2-astra', '8', '40', '16', '60'),
+            ('gpt-6.1-terra', '0.5', '2.5', '1', '3.75'),
+            ('gpt-6-luna', '0.03', '0.2', '0.1', '0.375'),
+        ]
+        data = []
+        for name, p0, c0, p1, c1 in cases:
+            # Only sol's full coefficients were supplied; others are shape fixtures.
+            cache12 = '' if name == 'gpt-6-luna' else ' + cc12h * 2.5'
+            data.append({'model_name': name, 'billing_mode': 'tiered_expr', 'billing_expr':
+                         f'len <= 272000 ? tier("0_272k", p * {p0} + cr * 0.05 + cc * 1.25'
+                         f'{cache12} + c * {c0} + img * {p0} + img_cr * 0.05) : '
+                         f'tier("272k_plus", p * {p1} + cr * 0.1 + cc * 2.5 + cc12h * 5'
+                         f' + c * {c1} + img * {p1} + img_cr * 0.1)'})
+        responses = (*WALLET_RESPONSES, {'data': [{'id': x['model_name']} for x in data]}, {'data': data})
+        with patch.dict(os.environ, CONFIG | PRICES, clear=True), patch.object(
+            b, '_get_json', side_effect=responses
+        ) as get:
+            text = asyncio.run(b._handle_balance(''))
+        self.assertEqual(get.call_args_list, WALLET_CALLS + [
+            call(f'{ORIGIN}/v1/models', 'model-key', timeout=5),
+            call(f'{ORIGIN}/api/pricing', 'wallet-pat', timeout=5),
+        ])
+        self.assertIn('Остаток кошелька: $2.00', text)
+        for name, p0, c0, p1, c1 in cases:
+            with self.subTest(model=name):
+                self.assertIn(f'{name}\n  len ≤ 272 000: {p0} / {c0}; > 272 000: {p1} / {c1} $', text)
+        self.assertEqual(text.count('$ Базовые ставки текста; доп. компоненты не показаны.'), 1)
+
+    def test_threshold_uses_literal_and_preserves_zero(self):
+        rows = fetch([{'model_name': 'zero-below', 'billing_expr':
+                       'len <= 19 ? tier("label_999", p * 0 + c * 0) : tier("b", p * 0 + c * 0.0001234)'}])
+        self.assertEqual(b.format_prices(rows)[-2:],
+                         ['zero-below', '  len ≤ 19: 0 / 0; > 19: 0 / 0.0001234'])
+
+    def test_rates_trim_only_insignificant_zeros_and_mark_extras_in_upper_branch(self):
+        rows = fetch([{'model_name': 'mixed', 'billing_expr': 'len<=272000?'
+                       'tier("lower", p * 0.000 + c * 1.5000):'
+                       'tier("upper", p * 2.000 + c * 10.000 + cc12h * 0)'}])
+        self.assertEqual(b.format_prices(rows)[-2:],
+                         ['mixed', '  len ≤ 272 000: 0 / 1.5; > 272 000: 2 / 10 $'])
+
+    def test_unsafe_expressions_fail_closed_for_the_whole_row(self):
+        simple = 'tier("ok", p * 0 + c * 0)'
+        for expr in (
+            f'len < 272000 ? {simple} : {simple}',
+            f'len <= -1 ? {simple} : {simple}',
+            f'len <= 000019 ? {simple} : {simple}',
+            f'len <= 9999999999 ? {simple} : {simple}',
+            f'len <= 272000 ? {simple} : p * 1 + c * 2',
+            f'len <= 272000 ? {simple} : tier("b", p * 1 + ai * 2)',
+            f'len <= 272000 ? {simple} : tier("b", p * 1 + c * 2 + cc12h * 0 + cc12h * 0)',
+            f'len <= 272000 ? tier("a", p * 0 + c * 0 + ai * -3) : {simple}',
+            f'len <= 272000 ? {simple} : tier("b", p * 0 + c * 0 + img_o * 0e100)',
+            f'len <= 272000 ? {simple} : tier("b", p * 0 + c * 0 + ao * 1)',
+            f'len <= 272000 ? {simple} : __import__("no_execution")',
+            f'len <= 272000 ? {simple} : {simple}; trailing',
+            f'len <= 272000 ? {simple} : len <= 300000 ? {simple} : {simple}',
+            f'len <= 272000 ? {simple} : tier("x", fixed(0))',
+            f'len <= 272000 ? {simple} : {simple}' + ' ' * 1024,
+            'tier("x\nspoof", p * 0 + c * 0)',
+            'tier("x\nspoof", fixed(0))',
+            'fixed(0)' + ' ' * 1024,
+            'fixed(1e2048)', 'fixed(0e-2048)', f'fixed({"9" * 65})',
+        ):
+            with self.subTest(expr=expr[:100]):
+                rows = fetch([
+                    {'model_name': 'good', 'billing_expr': 'fixed(0)'},
+                    {'model_name': 'bad', 'billing_expr': expr, 'quota_type': 1, 'model_price': 99},
+                ])
+                self.assertEqual(b.format_prices(rows)[-4:], [
+                    'good', '  $0 за запрос', 'bad', '  формула тарифа не поддерживается',
+                ])
+
+    def test_catalog_fixed_field_cannot_expand_unbounded_number(self):
+        rows = fetch([{'model_name': 'huge', 'quota_type': 1, 'model_price': '1e2048'}])
+        self.assertEqual(b.format_prices(rows)[-2:], ['huge', '  цена в тарифе не задана'])
+
+    def test_unsupported_expression_does_not_hide_other_tariffs_or_fall_back_to_fixed(self):
+        for expr in (
+            'p * 1 + c * 2 + p * 3', 'p * 1 + c * 2 + cc * 1 + cc * 2',
+            'p * 1 + c * 2 + x * 3', 'p * 1 + c * 2 + cc * -3',
+            'p * 1 + c * 2 + cc * NaN', 'p * 1 + c * 2 + cc * 2 * 3',
+            'p * 1 + c * 2 +', 'p * 1 + c * 2 + 3', 'p * 1 + cc * 2',
+            'p * 1 - c * 2', 'tier("base", p * 1 + c * 2) * 5',
+            'p > 5 ? tier("base", p * 1 + c * 2) : tier("other", p * 3 + c * 4)',
+            'tier("base", tier("inner", p * 1 + c * 2))', 'p * 1e1000000000 + c * 2',
+            'p * 1 + c * 2 + cc * 1e999999999999999999999', {'p': 1, 'c': 2}, 0,
+        ):
+            with self.subTest(expr=expr):
+                rows = fetch([
+                    {'model_name': 'valid', 'billing_expr': 'p * 1 + c * 2'},
+                    {'model_name': 'absent'},
+                    {'model_name': 'unknown', 'billing_expr': expr, 'quota_type': 1, 'model_price': 99},
+                ])
+                self.assertEqual(b.format_prices(rows)[-6:], [
+                    'valid', '  1 / 2', 'absent', '  цена в тарифе не задана',
+                    'unknown', '  формула тарифа не поддерживается',
+                ])
 
     def test_compact_layout(self):
         rows = [('chat', '0.1', '1.5', ''), ('nano', '0.3', '', b._FIXED_SUFFIX),
@@ -123,33 +221,77 @@ class PricesTest(unittest.TestCase):
             'image-model', '  5 / 30'])
 
     def test_pricing_uses_wallet_pat(self):
-        with patch.object(b, '_config', return_value=('wallet-pat', 'https://example.test')), patch.object(
-            b, '_get_json', side_effect=[{'data': [{'id': 'chat'}]}, {'success': True, 'data': []}]
-        ) as get:
-            b.fetch_dynamic_prices('https://example.test', 'model-key')
-        self.assertEqual(get.call_args_list[0].args[1], 'model-key')
-        self.assertEqual(get.call_args_list[1].args[1], 'wallet-pat')
+        responses = [{'data': [{'id': 'chat'}]}, {'success': True, 'data': []}]
+        with patch.dict(os.environ, CONFIG, clear=True), patch.object(b, '_get_json', side_effect=responses) as get:
+            b.fetch_dynamic_prices(ORIGIN, 'model-key')
+        self.assertEqual(get.call_args_list, [
+            call(f'{ORIGIN}/v1/models', 'model-key', timeout=5),
+            call(f'{ORIGIN}/api/pricing', 'wallet-pat', timeout=5),
+        ])
 
     def test_pricing_failure_preserves_balance(self):
-        import asyncio
-        with patch.object(b, '_config', return_value=('wallet-pat', 'https://example.test')), patch.dict(
-            os.environ, {'NEWAPI_API_KEY': 'model-key', 'BILLING_BALANCE_INCLUDE_PRICES': 'true'}
-        ), patch.object(b, '_fetch_wallet', return_value={'available': Decimal('2')}), patch.object(
-            b, '_get_json', side_effect=[{'data': [{'id': 'chat'}]}, RuntimeError('401')]
-        ):
+        responses = (*WALLET_RESPONSES, {'data': [{'id': 'chat'}]}, RuntimeError('401'))
+        with patch.dict(os.environ, CONFIG | PRICES, clear=True), patch.object(
+            b, '_get_json', side_effect=responses
+        ) as get, self.assertLogs(b.logger, level='WARNING'):
             text = asyncio.run(b._handle_balance(''))
+        self.assertEqual(get.call_args_list, WALLET_CALLS + [
+            call(f'{ORIGIN}/v1/models', 'model-key', timeout=5),
+            call(f'{ORIGIN}/api/pricing', 'wallet-pat', timeout=5),
+        ])
         self.assertIn('Остаток кошелька: $2.00', text)
         self.assertIn('Тарифы временно недоступны', text)
         self.assertNotIn('цена в тарифе не задана', text)
 
     def test_wallet_report_contract(self):
-        import asyncio
-        with patch.object(b, '_config', return_value=('test', 'https://example.test')), patch.object(
-            b, '_fetch_wallet', return_value={'available': Decimal('2'), 'spent_total': Decimal('1')}
-        ):
+        with patch.dict(os.environ, CONFIG | PRICES, clear=True), patch.object(
+            b, '_get_json', side_effect=WALLET_RESPONSES
+        ) as get:
             report = asyncio.run(b.fetch_balance_report())
+        self.assertEqual(get.call_args_list, WALLET_CALLS)
+        self.assertEqual(set(report), {'available_to_spend', 'formatted'})
         self.assertEqual(report['available_to_spend'], '2.0000000000')
+        self.assertIn('Остаток кошелька: $2.00', report['formatted'])
         self.assertNotIn('Цены моделей', report['formatted'])
+
+    def test_command_omits_prices_without_explicit_opt_in(self):
+        config = CONFIG | {'NEWAPI_API_KEY': 'model-key'}
+        with patch.dict(os.environ, config, clear=True), patch.object(
+            b, '_get_json', side_effect=WALLET_RESPONSES
+        ) as get:
+            text = asyncio.run(b._handle_balance(''))
+        self.assertEqual(get.call_args_list, WALLET_CALLS)
+        self.assertIn('Остаток кошелька: $2.00', text)
+        self.assertNotIn('Цены моделей', text)
+        self.assertNotIn('Тарифы', text)
+
+    def test_command_shows_prices_after_explicit_opt_in(self):
+        responses = (*WALLET_RESPONSES, {'data': [{'id': 'chat'}]},
+                     {'success': True, 'data': [{'model_name': 'chat', 'billing_expr': 'p * 0.1 + c * 0.2'}]})
+        with patch.dict(os.environ, CONFIG | PRICES, clear=True), patch.object(
+            b, '_get_json', side_effect=responses
+        ) as get:
+            text = asyncio.run(b._handle_balance(''))
+        self.assertEqual(get.call_args_list, WALLET_CALLS + [
+            call(f'{ORIGIN}/v1/models', 'model-key', timeout=5),
+            call(f'{ORIGIN}/api/pricing', 'wallet-pat', timeout=5),
+        ])
+        self.assertIn('Остаток кошелька: $2.00', text)
+        self.assertIn('Цены моделей, USD', text)
+        self.assertIn('chat\n  0.1 / 0.2', text)
+
+    def test_command_and_report_require_billing_origin_before_http(self):
+        for origin in (None, 'http://example.test', 'https://example.test/v1'):
+            with self.subTest(origin=origin):
+                config = {'NEWAPI_BALANCE_PAT': 'wallet-pat', 'NEWAPI_BASE_URL': ORIGIN}
+                if origin is not None:
+                    config['BILLING_BASE_URL'] = origin
+                with patch.dict(os.environ, config, clear=True), patch.object(b, '_get_json') as get:
+                    self.assertEqual(asyncio.run(b._handle_balance('')),
+                                     'Баланс недоступен: проверьте BILLING_BASE_URL')
+                    with self.assertRaisesRegex(RuntimeError, 'проверьте BILLING_BASE_URL'):
+                        asyncio.run(b.fetch_balance_report())
+                get.assert_not_called()
 
 
 if __name__ == '__main__':

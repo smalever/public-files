@@ -1,4 +1,4 @@
-"""Hermes /balance 3.1.2: user wallet via profile:read PAT, without LLM.
+"""Hermes /balance 3.2.2: user wallet via profile:read PAT, without LLM.
 
 GET /api/user/self supplies quota and used_quota across all user keys.
 GET /api/status supplies quota_per_unit. Daily spend is not available.
@@ -15,7 +15,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -125,32 +125,107 @@ def _fetch_wallet(base_url: str, pat: str) -> Mapping[str, Any]:
 
 
 _NUM = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-_TOKEN = re.compile(rf'\s*(?P<tier>tier\(\s*"[^"\\]*"\s*,\s*)?p\s*\*\s*(?P<p>{_NUM})\s*\+\s*c\s*\*\s*(?P<c>{_NUM})\s*(?(tier)\))\s*')
+_LABEL = r'"[A-Za-z0-9_. -]{1,64}"'
+_TIER_SUM = rf'tier\(\s*{_LABEL}\s*,\s*([^()]*)\)'
+_TIER = re.compile(rf'\s*{_TIER_SUM}\s*', re.ASCII)
+_THRESHOLD = re.compile(
+    rf'\s*len\s*<=\s*([1-9][0-9]{{0,8}}|0)\s*\?\s*{_TIER_SUM}\s*:\s*{_TIER_SUM}\s*', re.ASCII
+)
+_TOKEN_TERM = re.compile(
+    rf'\s*(p|c|cr|cc|cc1h|cc12h|img|img_cr|ai|img_o)\s*\*\s*({_NUM})\s*(\+|\Z)', re.ASCII
+)
 _FIXED = re.compile(
     rf'\s*(?:fixed\(\s*(?P<direct>{_NUM})\s*\)|'
-    rf'tier\(\s*"[^"\\]*"\s*,\s*fixed\(\s*(?P<tier>{_NUM})\s*\)\s*\))\s*'
+    rf'tier\(\s*{_LABEL}\s*,\s*fixed\(\s*(?P<tier>{_NUM})\s*\)\s*\))\s*', re.ASCII
 )
+_MAX_FORMULA_LENGTH = 1024
+_MAX_RATE_LENGTH = 64
+_MAX_RATE_EXPONENT = 64
 _FIXED_SUFFIX = " (фиксированная цена)"
+_BASE_ONLY = "base_only"
+_UNSUPPORTED = "unsupported"
 
 
-def _fixed_price(item: Mapping[str, Any]) -> str | None:
-    expr = item.get("billing_expr") or ""
-    if item.get("billing_mode") == "tiered_expr" or expr:
-        match = _FIXED.fullmatch(expr)
+class _LengthTier(NamedTuple):
+    limit: int
+    above_input: str
+    above_output: str
+    has_extras: bool
+
+
+_PriceRow = tuple[str, str, str, str | _LengthTier]
+
+
+def _bounded_rate(value: Any) -> Decimal | None:
+    if isinstance(value, str) and len(value) > _MAX_RATE_LENGTH:
+        return None
+    try:
+        rate = _number(value)
+    except BalanceResponseError:
+        return None
+    # Bound fixed-point rendering, including exponents on literal zeros.
+    parts = rate.as_tuple()
+    if rate < 0 or len(parts.digits) > _MAX_RATE_LENGTH or abs(parts.exponent) > _MAX_RATE_EXPONENT:
+        return None
+    return rate
+
+
+def _format_rate(rate: Decimal) -> str:
+    text = format(rate, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _sum_rates(body: str) -> tuple[str, str, bool] | None:
+    """Recognize a whole sum of distinct known fields, without evaluating it."""
+    coefficients: dict[str, Decimal] = {}
+    pos = 0
+    while True:
+        term = _TOKEN_TERM.match(body, pos)
+        if term is None or term[1] in coefficients:
+            return None
+        coefficient = _bounded_rate(term[2])
+        if coefficient is None:
+            return None
+        coefficients[term[1]] = coefficient
+        if not term[3]:
+            break
+        pos = term.end()
+    if "p" not in coefficients or "c" not in coefficients:
+        return None
+    return _format_rate(coefficients["p"]), _format_rate(coefficients["c"]), len(coefficients) > 2
+
+
+def _token_rates(expr: str) -> tuple[str, str, str | _LengthTier] | None:
+    if len(expr) > _MAX_FORMULA_LENGTH:
+        return None
+    threshold = _THRESHOLD.fullmatch(expr)
+    if threshold:
+        below, above = _sum_rates(threshold[2]), _sum_rates(threshold[3])
+        if below is None or above is None:
+            return None
+        return below[0], below[1], _LengthTier(int(threshold[1]), above[0], above[1], below[2] or above[2])
+    tier = _TIER.fullmatch(expr)
+    rates = _sum_rates(tier[1] if tier else expr)
+    if rates is not None:
+        inp, out, extras = rates
+        return inp, out, _BASE_ONLY if extras else ""
+    return None
+
+
+def _fixed_price(item: Mapping[str, Any], expr: Any, has_expr: bool) -> str | None:
+    if item.get("billing_mode") == "tiered_expr" or has_expr:
+        match = _FIXED.fullmatch(expr) if isinstance(expr, str) and len(expr) <= _MAX_FORMULA_LENGTH else None
         value = (match.group("direct") or match.group("tier")) if match else None
     elif item.get("quota_type") == 1:
         value = item.get("model_price")
     else:
         return None
-    try:
-        price = _number(value)
-    except BalanceResponseError:
-        return None
-    return format(price, "f") if price >= 0 else None
+    price = _bounded_rate(value)
+    return format(price, "f") if price is not None else None
 
 
-def fetch_dynamic_prices(base_url: str, user_key: str) -> list[tuple[str, str, str, str]]:
-    """Available models with first-tier token prices or constant USD per request."""
+def fetch_dynamic_prices(base_url: str, user_key: str) -> list[_PriceRow]:
+    """Available models with base token rates or constant USD per request."""
     root = _root(base_url)
     try:
         models = _object(_get_json(f"{root}/v1/models", user_key, timeout=5))
@@ -160,7 +235,7 @@ def fetch_dynamic_prices(base_url: str, user_key: str) -> list[tuple[str, str, s
         raise PricesUnavailableError("Тарифы временно недоступны.") from error
     if not allowed:
         return []
-    table: dict[str, tuple[str, str, str]] = {}
+    table: dict[str, tuple[str, str, str | _LengthTier]] = {}
     try:
         pat, _ = _config()
         if not pat:
@@ -169,39 +244,54 @@ def fetch_dynamic_prices(base_url: str, user_key: str) -> list[tuple[str, str, s
         if pricing.get("success") is False or not isinstance(pricing.get("data"), list):
             raise PricesUnavailableError("Invalid pricing catalog")
         for item in pricing.get("data", []):
-            expr = item.get("billing_expr") or ""
+            expr = item.get("billing_expr")
+            has_expr = expr is not None and expr != ""
             name = item.get("model_name")
-            token = _TOKEN.fullmatch(expr) if isinstance(expr, str) else None
-            fixed = _fixed_price(item)
+            token = _token_rates(expr) if isinstance(expr, str) else None
+            fixed = _fixed_price(item, expr, has_expr)
             if name and fixed is not None:
                 table[name] = (fixed, "", _FIXED_SUFFIX)
             elif name and token:
-                suffix = " (изображения, по токенам)" if "image" in name else ""
-                table[name] = (format(Decimal(token.group('p')), 'f'), format(Decimal(token.group('c')), 'f'), suffix)
+                table[name] = token
+            elif name and has_expr:
+                table.setdefault(name, ("", "", _UNSUPPORTED))
     except Exception as error:  # noqa: BLE001
         logger.warning("Failed to fetch New API pricing")
         raise PricesUnavailableError("Тарифы временно недоступны.") from error
     return [(m, *table[m]) if m in table else (m, "", "", "") for m in allowed]
 
 
-def format_prices(prices: list[tuple[str, str, str, str]]) -> list[str]:
-    def sort_key(row: tuple[str, str, str, str]) -> tuple[Any, ...]:
+def format_prices(prices: list[_PriceRow]) -> list[str]:
+    def sort_key(row: _PriceRow) -> tuple[Any, ...]:
         model, inp, out, _ = row
         return (not bool(inp or out), Decimal(inp or out or '0'), Decimal(out or '0'), model.casefold())
 
-    lines = ["", "Цены моделей, USD", "Токены: вход / выход за 1 млн", "Фикс: за запрос", ""]
+    lines = ["", "Цены моделей, USD", "Токены: вход / выход за 1 млн", "Фикс: за запрос"]
+    if any(suffix == _BASE_ONLY or (isinstance(suffix, _LengthTier) and suffix.has_extras)
+           for _, _, _, suffix in prices):
+        lines.append("$ Базовые ставки текста; доп. компоненты не показаны.")
+    lines.append("")
     for model, inp, out, suffix in sorted(prices, key=sort_key):
         lines.append(model)
         if suffix == _FIXED_SUFFIX and inp:
             lines.append(f"  ${inp} за запрос")
+        elif isinstance(suffix, _LengthTier):
+            limit = f"{suffix.limit:,}".replace(",", " ")
+            marker = " $" if suffix.has_extras else ""
+            lines.append(f"  len ≤ {limit}: {inp} / {out}; "
+                         f"> {limit}: {suffix.above_input} / {suffix.above_output}{marker}")
+        elif suffix == _BASE_ONLY:
+            lines.append(f"  {inp} / {out} $")
         elif inp or out:
             lines.append(f"  {inp} / {out}")
+        elif suffix == _UNSUPPORTED:
+            lines.append("  формула тарифа не поддерживается")
         else:
             lines.append("  цена в тарифе не задана")
     return lines
 
 
-def format_balance(payload: Mapping[str, Any], prices: list[tuple[str, str, str, str]], *, with_prices: bool = False) -> str:
+def format_balance(payload: Mapping[str, Any], prices: list[_PriceRow], *, with_prices: bool = False) -> str:
     net = payload["available"]
     lines = [
         "Баланс (USD)",

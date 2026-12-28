@@ -2,6 +2,20 @@
   "schema_version": 1,
   "releases": [
     {
+      "id": "2026-12-28-common-skills-3",
+      "date": "2026-12-28",
+      "changes": [
+        "Выпущены обновления billing-balance 3.2.2 и telegram-multimodal 3.0.1."
+      ],
+      "skills": [
+        {
+          "name": "bot-help",
+          "version": "1.3.1",
+          "changes": "Просмотр новостей и локальных изменений не требует права на запись общих файлов."
+        }
+      ]
+    },
+    {
       "id": "2026-12-28-common-skills-2",
       "date": "2026-12-28",
       "changes": ["Единые новости навыков и плагинов."],

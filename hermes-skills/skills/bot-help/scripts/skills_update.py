@@ -217,6 +217,21 @@ def load_catalog(tree):
         if isinstance(entry, dict) and entry.get("name"):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", entry["name"]) or entry["name"] in items:
                 raise RuntimeError("Invalid/duplicate catalog name")
+            if not isinstance(entry.get("path"), str):
+                raise RuntimeError("Invalid skill source path")
+            safe_path(tree, entry["path"])
+            target = destination(entry.get("target"))
+            path = ROOT / target
+            if target.parts[0] != "skills-custom" or (path.exists() and not path.is_dir()):
+                raise RuntimeError(f"Invalid skill target: {target}")
+            extras = entry.get("files", [])
+            if not isinstance(extras, list):
+                raise RuntimeError("Invalid catalog file list")
+            for extra in extras:
+                if not isinstance(extra, dict) or not isinstance(extra.get("from"), str):
+                    raise RuntimeError("Invalid catalog file entry")
+                safe_path(tree, extra["from"])
+                destination_file(extra.get("to"))
             items[entry["name"]] = entry
     return data, items
 
@@ -291,8 +306,29 @@ def safe_path(base, rel):
     return result
 
 
-def allowed(rel):
+def destination(rel):
+    """Validate inspection scope without granting write permission."""
+    if not isinstance(rel, str) or "\0" in rel or any(not part for part in rel.split("/")):
+        raise RuntimeError(f"Unsafe path: {rel}")
     p = safe_path(ROOT, rel).relative_to(ROOT)
+    if p.parts[0] == "skills-custom":
+        if len(p.parts) < 2:
+            raise RuntimeError(f"Invalid skill target: {rel}")
+    elif not ((p.parts[0] == "scripts" and len(p.parts) > 1) or str(p) == "home/python-runtime.md"):
+        raise RuntimeError(f"Not a shared script/runtime document: {rel}")
+    return p
+
+
+def destination_file(rel):
+    p = destination(rel)
+    path = ROOT / p
+    if path.exists() and not path.is_file():
+        raise RuntimeError(f"Invalid destination file: {rel}")
+    return p
+
+
+def allowed(rel):
+    p = destination(rel)
     if p.parts[0] != "skills-custom" and str(p) not in SHARED:
         raise RuntimeError(f"Destination not allowlisted: {rel}")
     if p.parts[0] != "skills-custom" and not (p.parts[0] == "scripts" or str(p) == "home/python-runtime.md"):
@@ -514,11 +550,11 @@ def installed_hashes(entry_state):
     return (entry_state or {}).get("files") or {}
 
 
-def local_changes(entry_state):
+def local_changes(entry_state, *, inspect_only=False):
     """Файлы, которые владелец изменил или удалил после установки."""
     changed = []
     for rel, digest in installed_hashes(entry_state).items():
-        path = safe_path(ROOT, str(allowed(rel)))
+        path = ROOT / (destination_file(rel) if inspect_only else allowed(rel))
         if not path.exists():
             changed.append({"file": rel, "change": "deleted"})
         elif sha256_file(path) != digest:
@@ -607,7 +643,7 @@ def cmd_check(args):
         elif not inst:
             available.append(info)
         if inst:
-            changes = local_changes(inst)
+            changes = local_changes(inst, inspect_only=not args.mark)
             if changes:
                 modified.append({"name": name, "files": changes})
 
