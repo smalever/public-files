@@ -13,6 +13,11 @@
   install NAME --commit SHA [--yes] [--from-staging]
                           конфликты блокируют установку; staging проверяется по pinned source
   adopt [NAME ...] --commit SHA   только при полном совпадении с источником
+  plugin-diff NAME --commit SHA   unified diff: установленный плагин → версия каталога
+  plugin-install NAME --commit SHA [--yes]
+                          установка/обновление плагина с бэкапом и откатом (без автоперезапуска)
+  plugin-rollback NAME [--backup ID] [--yes]
+                          откат плагина к резервной копии (без автоперезапуска)
   status                  что установлено из каталога и когда
 
 Любые мутации выполняются строго под lock с транзакционным журналом и бэкапом
@@ -21,6 +26,7 @@
 """
 
 import argparse
+import ast
 import contextlib
 import difflib
 import fcntl
@@ -51,6 +57,7 @@ STATE_DIR = Path(os.environ.get("BOT_HELP_STATE_DIR", str(ROOT / "bot-help")))
 STATE_FILE = STATE_DIR / "state.json"
 CACHE_DIR = Path(os.environ.get("BOT_HELP_CACHE_DIR", str(ROOT / "cache/bot-help")))
 BACKUP_DIR = ROOT / "backups/skills"
+PLUGIN_BACKUP_DIR = ROOT / "backups/plugins"
 DEFAULT_SHARED = frozenset({
     "home/python-runtime.md",
     "scripts/health_monitoring.py",
@@ -191,6 +198,16 @@ def source_tree(commit):
         plugin_catalog = safe_path(top, "hermes-plugins/catalog.json")
         if plugin_catalog.is_file():
             approved["@plugins/catalog.json"] = plugin_catalog.read_bytes()
+        plugins_root = safe_path(top, "hermes-plugins")
+        if plugins_root.is_dir():
+            for pname in sorted(PLUGIN_NAMES):
+                pdir = safe_path(plugins_root, pname)
+                if pdir.is_dir():
+                    for f in sorted(pdir.rglob("*")):
+                        rel_f = f.relative_to(pdir)
+                        safe_path(pdir, str(rel_f))
+                        if f.is_file() and "__pycache__" not in rel_f.parts and f.suffix != ".pyc":
+                            approved[f"@plugins/{pname}/{rel_f.as_posix()}"] = f.read_bytes()
         if root.exists():
             def inventory(directory):
                 result = {}
@@ -431,56 +448,137 @@ def locked(*, recover_pending=True):
         yield
 
 
+def _plugin_file_path(spec):
+    """Resolve '@plugin/<name>/<rel>' strictly inside HERMES_HOME/plugins/<name>/."""
+    if not isinstance(spec, str) or not spec.startswith("@plugin/") or "\0" in spec:
+        raise RuntimeError(f"Invalid plugin destination: {spec}")
+    rest = spec[len("@plugin/"):]
+    parts = rest.split("/", 1)
+    if len(parts) != 2 or not parts[1]:
+        raise RuntimeError(f"Invalid plugin destination: {spec}")
+    name, rel = parts
+    if name not in PLUGIN_NAMES:
+        raise RuntimeError(f"Plugin not allowlisted: {name}")
+    p = Path(rel)
+    if p.is_absolute() or not p.parts or any(x in ("..", ".", "") for x in rel.split("/")):
+        raise RuntimeError(f"Unsafe plugin file path: {rel}")
+    return safe_path(HERMES_HOME, f"plugins/{name}/{rel}")
+
+
+def _tx_destination(item_path, backup_kind=None):
+    if item_path == "@state":
+        return STATE_FILE
+    is_plugin = isinstance(item_path, str) and item_path.startswith("@plugin/")
+    if backup_kind == "plugins" and not is_plugin:
+        raise RuntimeError(f"Recovery halted: non-plugin path in plugin transaction: {item_path}")
+    if backup_kind == "skills" and is_plugin:
+        raise RuntimeError(f"Recovery halted: plugin path in skill transaction: {item_path}")
+    if is_plugin:
+        return _plugin_file_path(item_path)
+    return safe_path(ROOT, str(allowed(item_path)))
+
+
+def _tx_backup_dir(record):
+    kind = record.get("backup_kind", "skills")
+    if kind == "plugins":
+        return PLUGIN_BACKUP_DIR
+    if kind == "skills":
+        return BACKUP_DIR
+    raise RuntimeError(f"Recovery halted: unknown backup_kind {kind}")
+
+
 def recover():
     journal = STATE_DIR / "transaction.json"
     if not journal.exists():
         return
     record = json.loads(journal.read_text(encoding="utf-8"))
-    backup = safe_path(BACKUP_DIR, record["backup"])
+    backup_kind = record.get("backup_kind", "skills")
+    backup = safe_path(_tx_backup_dir(record), record["backup"])
 
-    # Phase 1: Verify current state against before/after journal hashes BEFORE ANY RESTORATION.
-    # If external/unrelated changes detected, STOP WITHOUT ANY PARTIAL ROLLBACK.
+    # Phase 1: Validate entire journal scope, uniqueness, backup bytes, and disk state
+    # BEFORE ANY RESTORATION. Read backup bytes once and keep them in memory for Phase 2.
+    seen_paths = set()
+    plugin_names_in_tx = set()
+    state_count = 0
+    validated = []
     for index, item in enumerate(record["files"]):
-        dst = STATE_FILE if item["path"] == "@state" else safe_path(ROOT, str(allowed(item["path"])))
-        was_absent = item.get("absent", False)
+        item_path = item.get("path")
+        if not isinstance(item_path, str) or item_path in seen_paths:
+            raise RuntimeError(f"Recovery halted: duplicate or invalid path in journal: {item_path}")
+        seen_paths.add(item_path)
+        dst = _tx_destination(item_path, backup_kind=backup_kind)
+        if item_path == "@state":
+            state_count += 1
+        elif backup_kind == "plugins":
+            plugin_names_in_tx.add(item_path[len("@plugin/"):].split("/", 1)[0])
+        raw_absent = item.get("absent", False)
+        raw_delete = item.get("delete", False)
+        if type(raw_absent) is not bool or type(raw_delete) is not bool:
+            raise RuntimeError(f"Recovery halted: non-boolean absent/delete flag for {item_path}")
+        was_absent = raw_absent
+        is_delete = raw_delete
         before_hash = item.get("hash")
         after_hash = item.get("after_hash")
+        mode = item.get("mode")
 
-        # Verify backup integrity first if file existed
+        if is_delete:
+            if was_absent or after_hash is not None:
+                raise RuntimeError(f"Recovery halted: invalid delete record for {item_path}")
+        elif not isinstance(after_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", after_hash):
+            raise RuntimeError(f"Recovery halted: missing/invalid after_hash for {item_path}")
+
+        backup_data = None
         if not was_absent:
+            if type(mode) is not int or not (0 <= mode <= 0o777):
+                raise RuntimeError(f"Recovery halted: invalid mode for {item_path}")
             backup_file = safe_path(backup, str(index))
             if not backup_file.is_file():
                 raise RuntimeError("Recovery halted: missing backup file; manual intervention required")
-            if sha256_file(backup_file) != before_hash:
+            backup_data = backup_file.read_bytes()
+            if hashlib.sha256(backup_data).hexdigest() != before_hash:
                 raise RuntimeError("Recovery halted: backup integrity failure; manual intervention required")
 
         # Check current disk state of dst
+        expected_current = None
         if not dst.exists():
-            if not was_absent and before_hash != after_hash:
+            if is_delete:
+                expected_current = None
+            elif not was_absent and before_hash != after_hash:
                 raise RuntimeError(
-                    f"Recovery halted: file {item['path']} unexpectedly missing; manual intervention required"
+                    f"Recovery halted: file {item_path} unexpectedly missing; manual intervention required"
                 )
         else:
             current_hash = sha256_file(dst)
             matches_before = (not was_absent and current_hash == before_hash)
-            matches_after = (after_hash is not None and current_hash == after_hash)
+            matches_after = (not is_delete and after_hash is not None and current_hash == after_hash)
             if not (matches_before or matches_after):
                 raise RuntimeError(
-                    f"Recovery halted: external changes detected in {item['path']} "
+                    f"Recovery halted: external changes detected in {item_path} "
                     f"(hash {current_hash} matches neither before nor after transaction); "
                     f"manual intervention required without partial rollback"
                 )
+            expected_current = current_hash
+        validated.append((item_path, was_absent, is_delete, backup_data, mode, expected_current))
 
-    # Phase 2: All validation succeeded. Now execute rollback safely.
-    for index, item in enumerate(record["files"]):
-        dst = STATE_FILE if item["path"] == "@state" else safe_path(ROOT, str(allowed(item["path"])))
-        if item.get("absent"):
+    if state_count != 1:
+        raise RuntimeError(f"Recovery halted: journal must contain exactly one @state entry (found {state_count})")
+    if backup_kind == "plugins" and len(plugin_names_in_tx) > 1:
+        raise RuntimeError("Recovery halted: plugin journal must target at most one plugin")
+
+    # Phase 2: All validation succeeded. Re-check target state immediately before each op.
+    for item_path, was_absent, is_delete, backup_data, mode, expected_current in validated:
+        dst = _tx_destination(item_path, backup_kind=backup_kind)
+        actual_current = sha256_file(dst) if dst.exists() else None
+        if actual_current != expected_current:
+            raise RuntimeError(
+                f"Recovery halted: target {item_path} changed during recovery before write"
+            )
+        if was_absent:
             if dst.exists():
                 dst.unlink()
                 fsync_dir(dst.parent)
         else:
-            data = safe_path(backup, str(index)).read_bytes()
-            atomic(dst, data, item["mode"])
+            atomic(dst, backup_data, mode)
     journal.unlink()
     fsync_dir(STATE_DIR)
 
@@ -493,36 +591,52 @@ def fsync_dir(directory):
         os.close(fd)
 
 
-def transaction(contents, state, expected_pre_hashes=None):
-    safe_path(BACKUP_DIR, "probe")
-    backup = BACKUP_DIR / uuid.uuid4().hex
+def transaction(contents, state, expected_pre_hashes=None, *,
+                plugin_contents=None, plugin_deletes=None, backup_root=None, backup_id=None):
+    bdir = backup_root or BACKUP_DIR
+    backup_kind = "plugins" if bdir == PLUGIN_BACKUP_DIR else "skills"
+    if backup_id is not None and not re.fullmatch(r"[0-9a-f]{32}", backup_id):
+        raise RuntimeError("Invalid backup_id")
+    safe_path(bdir, "probe")
+    backup = bdir / (backup_id or uuid.uuid4().hex)
     backup.mkdir(parents=True)
     files = []
+
+    plugin_items = list((plugin_contents or {}).items())
+    delete_items = list(plugin_deletes or [])
 
     # TOCTOU protection: verify destination fingerprint immediately before writes against plan baseline
     if expected_pre_hashes:
         for rel, expected_hash in expected_pre_hashes.items():
-            dst = ROOT / rel
+            if isinstance(rel, str) and rel.startswith("@plugin/"):
+                dst = _plugin_file_path(rel)
+            else:
+                dst = ROOT / rel
             actual_hash = sha256_file(dst) if dst.exists() else None
             if actual_hash != expected_hash:
                 raise RuntimeError(f"Destination {rel} modified right before write: fingerprint mismatch against baseline")
 
-    for index, dst in enumerate([ROOT / rel for rel in contents] + [STATE_FILE]):
+    targets = [(str(rel), ROOT / rel, data, False) for rel, data in contents.items()]
+    targets += [(spec, _plugin_file_path(spec), data, False) for spec, data in plugin_items]
+    targets += [(spec, _plugin_file_path(spec), None, True) for spec in delete_items]
+    state_bytes = json.dumps(state, ensure_ascii=False, indent=2).encode()
+    targets.append(("@state", STATE_FILE, state_bytes, False))
+
+    for index, (rel_path, dst, new_data, is_delete) in enumerate(targets):
         safe_path(dst.parent, dst.name)
-        is_state = (dst == STATE_FILE)
-        rel_path = "@state" if is_state else str(dst.relative_to(ROOT))
-        item = {"path": rel_path, "absent": not dst.exists()}
-        if is_state:
-            new_data = json.dumps(state, ensure_ascii=False, indent=2).encode()
-        else:
-            new_data = contents[dst.relative_to(ROOT)]
-        item["after_hash"] = hashlib.sha256(new_data).hexdigest()
+        item = {
+            "path": rel_path,
+            "absent": not dst.exists(),
+            "after_hash": None if is_delete else hashlib.sha256(new_data).hexdigest(),
+        }
+        if is_delete:
+            item["delete"] = True
         if dst.exists():
             data = dst.read_bytes()
             item.update(hash=hashlib.sha256(data).hexdigest(), mode=dst.stat().st_mode & 0o777)
             atomic(backup / str(index), data)
         files.append(item)
-    record = {"backup": backup.name, "files": files}
+    record = {"backup": backup.name, "backup_kind": backup_kind, "files": files}
     atomic(backup / "manifest.json", json.dumps(record).encode())
     atomic(STATE_DIR / "transaction.json", json.dumps(record).encode())
     try:
@@ -534,6 +648,22 @@ def transaction(contents, state, expected_pre_hashes=None):
                 if curr_hash != expected_pre_hashes[rel]:
                     raise RuntimeError(f"Destination {rel} modified during transaction before write: fingerprint mismatch")
             atomic(dst, data, dst.stat().st_mode & 0o777 if dst.exists() else 0o644)
+        for spec, data in plugin_items:
+            dst = _plugin_file_path(spec)
+            if expected_pre_hashes and spec in expected_pre_hashes:
+                curr_hash = sha256_file(dst) if dst.exists() else None
+                if curr_hash != expected_pre_hashes[spec]:
+                    raise RuntimeError(f"Destination {spec} modified during transaction before write: fingerprint mismatch")
+            atomic(dst, data, dst.stat().st_mode & 0o777 if dst.exists() else 0o644)
+        for spec in delete_items:
+            dst = _plugin_file_path(spec)
+            if expected_pre_hashes and spec in expected_pre_hashes:
+                curr_hash = sha256_file(dst) if dst.exists() else None
+                if curr_hash != expected_pre_hashes[spec]:
+                    raise RuntimeError(f"Destination {spec} modified during transaction before delete: fingerprint mismatch")
+            if dst.exists():
+                dst.unlink()
+                fsync_dir(dst.parent)
         save_state(state)
         (STATE_DIR / "transaction.json").unlink()
         fsync_dir(STATE_DIR)
@@ -850,6 +980,384 @@ def cmd_install(args):
     out(result)
 
 
+def _version_key(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", value):
+        raise RuntimeError("Invalid plugin version")
+    return tuple(map(int, value.split(".")))
+
+
+def _load_plugin_catalog_entry(tree, name):
+    if name not in PLUGIN_NAMES:
+        raise RuntimeError(f"Plugin not allowlisted: {name}")
+    snapshot = SOURCE_BYTES.get(str(tree))
+    if snapshot is None:
+        raise RuntimeError("Plugin operation requires verified immutable source snapshot")
+    raw = snapshot.get("@plugins/catalog.json")
+    if raw is None:
+        raise RuntimeError("Plugin catalog missing in pinned snapshot")
+    if len(raw) > PLUGIN_LIMIT:
+        raise RuntimeError("Plugin catalog too large")
+    data = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema_version")) is not int
+        or data["schema_version"] != 1
+        or not isinstance(data.get("plugins"), list)
+        or len(data["plugins"]) > 4
+    ):
+        raise RuntimeError("Invalid plugin catalog schema")
+    seen = set()
+    matched = None
+    for entry in data["plugins"]:
+        if not isinstance(entry, dict) or set(entry) != {"name", "version", "changes"}:
+            raise RuntimeError("Invalid plugin entry")
+        ename, eversion, echanges = entry["name"], entry["version"], entry["changes"]
+        if (
+            not isinstance(ename, str)
+            or ename not in PLUGIN_NAMES
+            or ename in seen
+            or not isinstance(eversion, str)
+            or len(eversion) > 64
+            or not isinstance(echanges, str)
+            or len(echanges) > 2000
+        ):
+            raise RuntimeError("Invalid plugin data")
+        _version_key(eversion)
+        seen.add(ename)
+        if ename == name:
+            matched = entry
+    if matched is None:
+        raise RuntimeError(f"Plugin {name} not found in catalog")
+    return matched
+
+
+def plugin_snapshot(tree, name):
+    """Return validated ({rel: bytes}, version) for an allowlisted plugin from immutable snapshot."""
+    catalog_entry = _load_plugin_catalog_entry(tree, name)
+    snapshot = SOURCE_BYTES.get(str(tree))
+    prefix = f"@plugins/{name}/"
+    contents = {}
+    for key, data in sorted(snapshot.items()):
+        if key.startswith(prefix):
+            rel = key[len(prefix):]
+            p = Path(rel)
+            if p.is_absolute() or not p.parts or any(x in ("..", ".", "") for x in rel.split("/")):
+                raise RuntimeError(f"Unsafe plugin source path: {rel}")
+            if "__pycache__" in p.parts or p.suffix == ".pyc":
+                continue
+            contents[rel] = data
+    if not contents or "plugin.yaml" not in contents or "__init__.py" not in contents:
+        raise RuntimeError(f"Plugin source missing or incomplete for {name} (requires plugin.yaml and __init__.py)")
+    manifest = yaml.safe_load(contents["plugin.yaml"].decode("utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("name") != name or not isinstance(manifest.get("version"), str):
+        raise RuntimeError(f"Invalid plugin.yaml for {name}")
+    version = manifest["version"]
+    _version_key(version)
+    if version != catalog_entry["version"]:
+        raise RuntimeError(f"Plugin version mismatch: plugin.yaml={version} catalog={catalog_entry['version']}")
+    for rel, data in contents.items():
+        if rel.endswith(".py"):
+            try:
+                ast.parse(data.decode("utf-8"), filename=rel)
+            except (UnicodeDecodeError, SyntaxError) as exc:
+                raise RuntimeError(f"Syntax check failed for {name}/{rel}: {exc}")
+    return contents, version
+
+
+def _plugin_local_changes(entry_state, name):
+    changed = []
+    for rel, digest in installed_hashes(entry_state).items():
+        path = _plugin_file_path(f"@plugin/{name}/{rel}")
+        if not path.exists():
+            changed.append({"file": rel, "change": "deleted"})
+        elif sha256_file(path) != digest:
+            changed.append({"file": rel, "change": "modified"})
+    return changed
+
+
+def _plugin_installed_version(name):
+    manifest = safe_path(HERMES_HOME, f"plugins/{name}/plugin.yaml")
+    if not manifest.exists():
+        return None
+    if not manifest.is_file() or manifest.stat().st_size > PLUGIN_LIMIT:
+        raise RuntimeError("Invalid plugin manifest")
+    local = yaml.safe_load(manifest.read_bytes())
+    if not isinstance(local, dict) or local.get("name") != name or not isinstance(local.get("version"), str):
+        raise RuntimeError("Invalid plugin manifest")
+    return local["version"]
+
+
+def cmd_plugin_diff(args):
+    commit = pinned(args)
+    tree = source_tree(commit)
+    contents, version = plugin_snapshot(tree, args.name)
+    from_version = _plugin_installed_version(args.name)
+    chunks, summary = [], []
+    pdir = safe_path(HERMES_HOME, f"plugins/{args.name}")
+    for rel, data in sorted(contents.items()):
+        dst = _plugin_file_path(f"@plugin/{args.name}/{rel}")
+        new = data.decode("utf-8", errors="replace").splitlines(keepends=True)
+        old = dst.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if dst.exists() else []
+        if old != new:
+            summary.append({"file": rel, "change": "modified" if dst.exists() else "added"})
+            chunks.append("".join(difflib.unified_diff(old, new, f"установлено/plugins/{args.name}/{rel}", f"каталог/hermes-plugins/{args.name}/{rel}")))
+    if pdir.is_dir():
+        for f in sorted(pdir.rglob("*")):
+            rel_f = f.relative_to(pdir)
+            safe_path(pdir, str(rel_f))
+            if f.is_file() and "__pycache__" not in rel_f.parts and f.suffix != ".pyc":
+                rel_s = rel_f.as_posix()
+                if rel_s not in contents:
+                    summary.append({"file": rel_s, "change": "extra_local"})
+    out({"name": args.name, "commit": commit, "from_version": from_version, "to_version": version,
+         "files": summary, "diff": "\n".join(chunks)[:60000]})
+
+
+def cmd_plugin_install(args):
+    state = load_state()
+    if args.force:
+        raise RuntimeError("--force deprecated and refused: local changes cannot be overwritten")
+    commit = pinned(args)
+    tree = source_tree(commit)
+    contents, version = plugin_snapshot(tree, args.name)
+    from_version = _plugin_installed_version(args.name)
+    inst = (state.get("installed_plugins") or {}).get(args.name)
+    old = installed_hashes(inst)
+    current = set(contents)
+
+    # Read destination hashes ONCE to avoid TOCTOU drift between conflict check and transaction baseline
+    tx_contents = {f"@plugin/{args.name}/{rel}": data for rel, data in sorted(contents.items())}
+    baseline_pre = {}
+    plan = []
+    for rel, data in sorted(contents.items()):
+        spec = f"@plugin/{args.name}/{rel}"
+        dst = _plugin_file_path(spec)
+        baseline_pre[spec] = sha256_file(dst) if dst.exists() else None
+        plan.append({"file": rel, "action": "overwrite" if baseline_pre[spec] is not None else "add"})
+
+    changes = []
+    if inst:
+        for rel, digest in sorted(old.items()):
+            spec = f"@plugin/{args.name}/{rel}"
+            if spec in baseline_pre:
+                cur = baseline_pre[spec]
+            else:
+                path = _plugin_file_path(spec)
+                cur = sha256_file(path) if path.exists() else None
+            if cur is None:
+                changes.append({"file": rel, "change": "deleted"})
+            elif cur != digest:
+                changes.append({"file": rel, "change": "modified"})
+        if set(old) - current:
+            changes.append({"change": "source_deleted", "files": sorted(set(old) - current)})
+
+    for rel, data in sorted(contents.items()):
+        spec = f"@plugin/{args.name}/{rel}"
+        cur = baseline_pre[spec]
+        if rel not in old and cur is not None and cur != hashlib.sha256(data).hexdigest():
+            if inst or not getattr(args, "allow_untracked_existing", False):
+                changes.append({"file": rel, "change": "untracked_conflict"})
+
+    pdir = safe_path(HERMES_HOME, f"plugins/{args.name}")
+    untracked_existing = (not inst) and pdir.is_dir()
+    extra_local = []
+    if pdir.is_dir():
+        for f in sorted(pdir.rglob("*")):
+            rel_f = f.relative_to(pdir)
+            safe_path(pdir, str(rel_f))
+            if f.is_file() and "__pycache__" not in rel_f.parts and f.suffix != ".pyc":
+                rel_s = rel_f.as_posix()
+                if rel_s not in old and rel_s not in current:
+                    extra_local.append(rel_s)
+
+    result = {
+        "name": args.name,
+        "from_version": from_version,
+        "to_version": version,
+        "commit": commit,
+        "plan": plan,
+        "untracked_existing": untracked_existing,
+        "extra_local_files": extra_local,
+        "modified_by_owner": changes,
+        "restart_required": True,
+    }
+    if changes:
+        has_source_deleted = any(c.get("change") == "source_deleted" for c in changes)
+        has_untracked = any(c.get("change") == "untracked_conflict" for c in changes)
+        if has_source_deleted:
+            deleted_files = [f for c in changes if c.get("change") == "source_deleted" for f in c.get("files", [])]
+            result["blocked"] = (
+                "Upstream removed previously installed plugin files. Automated deletion is prohibited as a safe boundary; "
+                "reconcile obsolete files manually in maintenance window."
+            )
+            result["reconciliation_recommendation"] = (
+                f"Obsolete files {deleted_files} were deleted upstream. Reconcile or archive them manually "
+                "in an administrative maintenance window before re-running installation."
+            )
+        elif has_untracked and untracked_existing:
+            result["blocked"] = (
+                "Existing untracked plugin files differ from pinned source. "
+                "Review plugin-diff and pass --allow-untracked-existing to explicitly replace them with a full backup "
+                "(this is not an exact-match adopt)."
+            )
+        else:
+            result["blocked"] = "Local/source conflicts: plugin installation refused; no force override"
+        out(result, 3)
+    if not args.yes:
+        result["dry_run"] = True
+        out(result)
+
+    hashes = {rel: hashlib.sha256(data).hexdigest() for rel, data in sorted(contents.items())}
+    backup_id = uuid.uuid4().hex
+    backup_state = json.loads(json.dumps(state))
+    backup_state.setdefault("installed_plugins", {})[args.name] = {
+        "version": version,
+        "commit": commit,
+        "installed_at": now_iso(),
+        "previous_version": from_version,
+        "backup": backup_id,
+        "files": hashes,
+    }
+    backup_path = transaction({}, backup_state, expected_pre_hashes=baseline_pre,
+                              plugin_contents=tx_contents, backup_root=PLUGIN_BACKUP_DIR,
+                              backup_id=backup_id)
+    result.update({
+        "installed": True,
+        "backup": backup_path,
+        "backup_id": backup_id,
+        "note": "Файлы плагина обновлены. Автоперезапуск отключён: для активации нужен перезапуск Hermes администратором.",
+    })
+    out(result)
+
+
+def cmd_plugin_rollback(args):
+    if args.name not in PLUGIN_NAMES:
+        raise RuntimeError(f"Plugin not allowlisted: {args.name}")
+    state = load_state()
+    inst = (state.get("installed_plugins") or {}).get(args.name)
+    latest_backup = (inst or {}).get("backup")
+    backup_id = args.backup or latest_backup
+    if not backup_id or not re.fullmatch(r"[0-9a-f]{32}", backup_id):
+        raise RuntimeError("No valid plugin backup ID found for rollback")
+    if latest_backup and backup_id != latest_backup:
+        raise RuntimeError("Rollback only permitted for the latest backup of this plugin")
+    if not latest_backup:
+        raise RuntimeError("No tracked plugin installation found for rollback")
+    backup = safe_path(PLUGIN_BACKUP_DIR, backup_id)
+    manifest_path = safe_path(backup, "manifest.json")
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Backup manifest missing for {backup_id}")
+    record = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if record.get("backup_kind") != "plugins":
+        raise RuntimeError("Selected backup is not a plugin backup")
+
+    prefix = f"@plugin/{args.name}/"
+    record_files = record.get("files") or []
+    seen = set()
+    state_items = []
+    items = []
+    for i, item in enumerate(record_files):
+        path_val = item.get("path")
+        if not isinstance(path_val, str) or path_val in seen:
+            raise RuntimeError(f"Invalid or duplicate path in backup manifest: {path_val}")
+        seen.add(path_val)
+        if path_val == "@state":
+            state_items.append((i, item))
+        elif path_val.startswith(prefix):
+            items.append((i, item))
+        else:
+            raise RuntimeError(f"Unexpected path in plugin backup manifest: {path_val}")
+    if not items:
+        raise RuntimeError(f"Backup {backup_id} does not contain files for plugin {args.name}")
+    if len(state_items) != 1:
+        raise RuntimeError(f"Backup manifest must contain exactly one @state entry (found {len(state_items)})")
+
+    # Load previous @state from backup to accurately restore installed_plugins[name]
+    prev_state_entry = None
+    si, sitem = state_items[0]
+    if not sitem.get("absent"):
+        sbfile = safe_path(backup, str(si))
+        if not sbfile.is_file():
+            raise RuntimeError("Backup state snapshot missing")
+        sbytes = sbfile.read_bytes()
+        if hashlib.sha256(sbytes).hexdigest() != sitem.get("hash"):
+            raise RuntimeError("Backup state snapshot integrity failure")
+        prev_state = json.loads(sbytes.decode("utf-8"))
+        prev_state_entry = (prev_state.get("installed_plugins") or {}).get(args.name)
+
+    plan = []
+    restore_contents = {}
+    delete_specs = []
+    baseline_pre = {}
+    conflicts = []
+    for index, item in items:
+        spec = item["path"]
+        dst = _plugin_file_path(spec)
+        current_hash = sha256_file(dst) if dst.exists() else None
+        raw_absent = item.get("absent", False)
+        raw_delete = item.get("delete", False)
+        if type(raw_absent) is not bool or type(raw_delete) is not bool:
+            raise RuntimeError(f"Invalid boolean flags in backup manifest for {spec}")
+        expected_after = item.get("after_hash")
+        baseline_pre[spec] = current_hash
+        rel = spec[len(prefix):]
+
+        if raw_delete:
+            if expected_after is not None:
+                raise RuntimeError(f"Invalid delete entry in backup manifest for {rel}")
+            if current_hash is not None:
+                conflicts.append({"file": rel, "change": "recreated_since_backup"})
+        else:
+            if not isinstance(expected_after, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_after):
+                raise RuntimeError(f"Missing or invalid after_hash in backup manifest for {rel}")
+            if current_hash != expected_after:
+                conflicts.append({"file": rel, "change": "modified_since_backup"})
+
+        if raw_absent:
+            plan.append({"file": rel, "action": "delete_added"})
+            if current_hash is not None:
+                delete_specs.append(spec)
+        else:
+            bfile = safe_path(backup, str(index))
+            if not bfile.is_file():
+                raise RuntimeError(f"Backup file missing for {rel}")
+            data = bfile.read_bytes()
+            if hashlib.sha256(data).hexdigest() != item.get("hash"):
+                raise RuntimeError(f"Backup integrity failure for {rel}")
+            restore_contents[spec] = data
+            plan.append({"file": rel, "action": "restore"})
+
+    result = {
+        "name": args.name,
+        "backup_id": backup_id,
+        "plan": plan,
+        "modified_by_owner": conflicts,
+        "restart_required": True,
+    }
+    if conflicts:
+        result["blocked"] = "Rollback refused: plugin files were modified since the selected backup"
+        out(result, 3)
+    if not args.yes:
+        result["dry_run"] = True
+        out(result)
+
+    new_state = json.loads(json.dumps(state))
+    if prev_state_entry is not None:
+        new_state.setdefault("installed_plugins", {})[args.name] = prev_state_entry
+    else:
+        (new_state.get("installed_plugins") or {}).pop(args.name, None)
+
+    rb_backup = transaction({}, new_state, expected_pre_hashes=baseline_pre,
+                            plugin_contents=restore_contents, plugin_deletes=delete_specs,
+                            backup_root=PLUGIN_BACKUP_DIR)
+    result.update({
+        "rolled_back": True,
+        "safety_backup": rb_backup,
+        "note": "Файлы плагина восстановлены из резервной копии. Автоперезапуск отключён: для активации нужен перезапуск Hermes администратором.",
+    })
+    out(result)
+
+
 def cmd_adopt(args):
     state = load_state()
     commit = pinned(args)
@@ -895,10 +1403,18 @@ def main(argv=None):
     i = sub.add_parser("install"); i.add_argument("name")
     i.add_argument("--yes", action="store_true"); i.add_argument("--force", action="store_true")
     i.add_argument("--from-staging", action="store_true"); i.set_defaults(fn=cmd_install)
+    pd = sub.add_parser("plugin-diff"); pd.add_argument("name"); pd.set_defaults(fn=cmd_plugin_diff)
+    pi = sub.add_parser("plugin-install"); pi.add_argument("name")
+    pi.add_argument("--yes", action="store_true"); pi.add_argument("--force", action="store_true")
+    pi.add_argument("--allow-untracked-existing", action="store_true")
+    pi.set_defaults(fn=cmd_plugin_install)
+    pr = sub.add_parser("plugin-rollback"); pr.add_argument("name")
+    pr.add_argument("--backup"); pr.add_argument("--yes", action="store_true")
+    pr.set_defaults(fn=cmd_plugin_rollback)
     a = sub.add_parser("adopt"); a.add_argument("names", nargs="*"); a.set_defaults(fn=cmd_adopt)
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
-    for parser in (c, d, f, i, a):
-        parser.add_argument("--commit", help="Exact immutable 40hex commit; required for install/fetch/adopt")
+    for parser in (c, d, f, i, pd, pi, a):
+        parser.add_argument("--commit", help="Exact immutable 40hex commit; required for install/fetch/adopt/plugin-install")
     args = p.parse_args(argv)
     try:
         if getattr(args, "mark", False):
@@ -906,9 +1422,9 @@ def main(argv=None):
                 raise RuntimeError("Explicit --commit required for --mark; use the SHA returned by check")
             if SOURCE_DIR:
                 raise RuntimeError("BOT_HELP_SOURCE_DIR is mutable/unverified; marking news is prohibited")
-        if SOURCE_DIR and args.cmd in ("install", "adopt", "fetch"):
-            raise RuntimeError("BOT_HELP_SOURCE_DIR is mutable/unverified; install/adopt/fetch prohibited")
-        if args.cmd in ("install", "fetch", "adopt") and not args.commit:
+        if SOURCE_DIR and args.cmd in ("install", "adopt", "fetch", "plugin-install"):
+            raise RuntimeError("BOT_HELP_SOURCE_DIR is mutable/unverified; install/adopt/fetch/plugin-install prohibited")
+        if args.cmd in ("install", "fetch", "adopt", "plugin-install", "plugin-diff") and not args.commit:
             raise RuntimeError("Explicit --commit required; use the SHA returned by check/diff")
         if args.cmd != "status" and getattr(args, "name", None) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.name):
             raise RuntimeError("Unsafe skill name")

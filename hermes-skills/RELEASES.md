@@ -1,5 +1,9 @@
 # Что нового
 
+## 2026-12-29-common-skills-1
+
+- **bot-help 1.4.0** — Добавлены `plugin-diff`, `plugin-install` и `plugin-rollback` для разрешённых плагинов (`billing-balance`, `quiet-session-reset`, `smart-image-gen`, `telegram-multimodal`) с бэкапом, проверкой `plugin.yaml` и `ast.parse` и транзакционным откатом. Новости `check` остаются read-only, установка — только по явному «да» владельца, без автоперезапуска Hermes.
+
 ## 2026-12-28-common-skills-3
 
 - **bot-help 1.3.1** — Просмотр новостей и локальных изменений не требует права на запись общих файлов.

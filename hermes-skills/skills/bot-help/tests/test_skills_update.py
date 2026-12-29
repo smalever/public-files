@@ -841,6 +841,228 @@ class SkillsUpdateTests(unittest.TestCase):
                 module.source_tree("b" * 40)
             self.assertIn("exceeded size limit", str(ctx.exception).lower())
 
+    def _make_plugin_archive(self, commit, plugin_name, version, files, catalog_version=None):
+        archive = io.BytesIO()
+        prefix = f"repo-{commit}"
+        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+            def add_bytes(rel, data):
+                ti = tarfile.TarInfo(f"{prefix}/{rel}")
+                ti.size = len(data)
+                tar.addfile(ti, io.BytesIO(data))
+            add_bytes("hermes-skills/catalog.yaml", b"skills: []\n")
+            cat = {
+                "schema_version": 1,
+                "plugins": [{
+                    "name": plugin_name,
+                    "version": catalog_version or version,
+                    "changes": "Тестовое обновление плагина",
+                }],
+            }
+            add_bytes("hermes-plugins/catalog.json", json.dumps(cat).encode("utf-8"))
+            for rel, data in files.items():
+                add_bytes(f"hermes-plugins/{plugin_name}/{rel}", data)
+        return archive.getvalue()
+
+    def _run_plugin_module(self, args, archive_bytes):
+        spec = importlib.util.spec_from_file_location("updater_plugin_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.SOURCE_DIR = None
+        module.ROOT = self.root
+        module.STATE_DIR = Path(self.env["BOT_HELP_STATE_DIR"])
+        module.STATE_FILE = module.STATE_DIR / "state.json"
+        module.CACHE_DIR = Path(self.env["BOT_HELP_CACHE_DIR"])
+        module.BACKUP_DIR = self.root / "backups/skills"
+        module.PLUGIN_BACKUP_DIR = self.root / "backups/plugins"
+        module.HERMES_HOME = Path(self.env["HERMES_HOME"])
+        buf = io.StringIO()
+        code = 0
+        with mock.patch.object(module, "_http", return_value=archive_bytes), \
+             mock.patch("sys.stdout", buf):
+            try:
+                module.main(args)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, json.loads(buf.getvalue())
+
+    def test_plugin_install_dry_run_install_diff_and_rollback(self):
+        hermes_home = Path(self.env["HERMES_HOME"])
+        pdir = hermes_home / "plugins/billing-balance"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "plugin.yaml").write_text("name: billing-balance\nversion: 3.2.0\n", encoding="utf-8")
+        (pdir / "__init__.py").write_text("VERSION = '3.2.0'\n", encoding="utf-8")
+        # User plugin-data must remain untouched
+        pdata = hermes_home / "plugin-data/billing-balance/local.db"
+        pdata.parent.mkdir(parents=True, exist_ok=True)
+        pdata.write_bytes(b"owner-data")
+
+        commit = "c" * 40
+        archive = self._make_plugin_archive(commit, "billing-balance", "3.2.2", {
+            "plugin.yaml": b"name: billing-balance\nversion: 3.2.2\n",
+            "__init__.py": b"VERSION = '3.2.2'\n",
+            "helper.py": b"HELPER = True\n",
+        })
+
+        # Diff works
+        code, diff_data = self._run_plugin_module(["plugin-diff", "billing-balance", "--commit", commit], archive)
+        self.assertEqual(code, 0)
+        self.assertEqual(diff_data["from_version"], "3.2.0")
+        self.assertEqual(diff_data["to_version"], "3.2.2")
+        self.assertIn("helper.py", [f["file"] for f in diff_data["files"]])
+
+        # Dry-run without --allow-untracked-existing blocks overwriting existing untracked plugin files
+        code, blocked_plan = self._run_plugin_module(["plugin-install", "billing-balance", "--commit", commit], archive)
+        self.assertEqual(code, 3)
+        self.assertTrue(blocked_plan["untracked_existing"])
+        self.assertIn("blocked", blocked_plan)
+        self.assertIn("3.2.0", (pdir / "plugin.yaml").read_text(encoding="utf-8"))
+
+        # Dry-run with --allow-untracked-existing (without --yes) builds plan without modifying disk
+        code, plan = self._run_plugin_module(
+            ["plugin-install", "billing-balance", "--commit", commit, "--allow-untracked-existing"], archive
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(plan["dry_run"])
+        self.assertTrue(plan["untracked_existing"])
+        self.assertTrue(plan["restart_required"])
+        self.assertIn("3.2.0", (pdir / "plugin.yaml").read_text(encoding="utf-8"))
+        self.assertFalse((pdir / "helper.py").exists())
+
+        # Install with --yes --allow-untracked-existing updates files and saves backup_id inside the same transaction
+        code, inst = self._run_plugin_module(
+            ["plugin-install", "billing-balance", "--commit", commit, "--yes", "--allow-untracked-existing"], archive
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(inst["installed"])
+        self.assertTrue(inst["restart_required"])
+        self.assertIn("3.2.2", (pdir / "plugin.yaml").read_text(encoding="utf-8"))
+        self.assertTrue((pdir / "helper.py").exists())
+        self.assertEqual(pdata.read_bytes(), b"owner-data")
+        state_after = json.loads((Path(self.env["BOT_HELP_STATE_DIR"]) / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after["installed_plugins"]["billing-balance"]["backup"], inst["backup_id"])
+
+        # Rollback refuses if a file was modified since backup
+        (pdir / "helper.py").write_text("LOCAL_EDIT = True\n", encoding="utf-8")
+        code, rb_blocked = self._run_plugin_module(["plugin-rollback", "billing-balance", "--yes"], archive)
+        self.assertEqual(code, 3)
+        self.assertIn("blocked", rb_blocked)
+        self.assertEqual((pdir / "helper.py").read_text(encoding="utf-8"), "LOCAL_EDIT = True\n")
+        (pdir / "helper.py").write_text("HELPER = True\n", encoding="utf-8")
+
+        # Rollback dry-run shows restore + delete_added
+        code, rb_plan = self._run_plugin_module(["plugin-rollback", "billing-balance"], archive)
+        self.assertEqual(code, 0)
+        self.assertTrue(rb_plan["dry_run"])
+        actions = {p["file"]: p["action"] for p in rb_plan["plan"]}
+        self.assertEqual(actions["plugin.yaml"], "restore")
+        self.assertEqual(actions["helper.py"], "delete_added")
+
+        # Rollback --yes restores 3.2.0 and removes helper.py
+        code, rb = self._run_plugin_module(["plugin-rollback", "billing-balance", "--yes"], archive)
+        self.assertEqual(code, 0)
+        self.assertTrue(rb["rolled_back"])
+        self.assertTrue(rb["restart_required"])
+        self.assertIn("3.2.0", (pdir / "plugin.yaml").read_text(encoding="utf-8"))
+        self.assertFalse((pdir / "helper.py").exists())
+        self.assertEqual(pdata.read_bytes(), b"owner-data")
+
+    def test_plugin_install_rejects_syntax_error_and_version_mismatch(self):
+        commit_bad_py = "d" * 40
+        bad_py = self._make_plugin_archive(commit_bad_py, "telegram-multimodal", "3.1.0", {
+            "plugin.yaml": b"name: telegram-multimodal\nversion: 3.1.0\n",
+            "__init__.py": b"X = 1\n",
+            "broken.py": b"def oops(:\n",
+        })
+        code, err = self._run_plugin_module(["plugin-install", "telegram-multimodal", "--commit", commit_bad_py, "--yes"], bad_py)
+        self.assertEqual(code, 1)
+        self.assertIn("syntax", err["error"].lower())
+
+        commit_no_init = "f" * 40
+        no_init = self._make_plugin_archive(commit_no_init, "telegram-multimodal", "3.1.0", {
+            "plugin.yaml": b"name: telegram-multimodal\nversion: 3.1.0\n",
+        })
+        code, err = self._run_plugin_module(["plugin-install", "telegram-multimodal", "--commit", commit_no_init, "--yes"], no_init)
+        self.assertEqual(code, 1)
+        self.assertIn("__init__.py", err["error"])
+
+        commit_mismatch = "e" * 40
+        mismatch = self._make_plugin_archive(commit_mismatch, "telegram-multimodal", "3.1.0", {
+            "plugin.yaml": b"name: telegram-multimodal\nversion: 3.1.0\n",
+            "__init__.py": b"X = 1\n",
+        }, catalog_version="3.1.1")
+        code, err = self._run_plugin_module(["plugin-install", "telegram-multimodal", "--commit", commit_mismatch, "--yes"], mismatch)
+        self.assertEqual(code, 1)
+        self.assertIn("mismatch", err["error"].lower())
+
+    def test_plugin_install_blocks_local_mod_and_source_deleted(self):
+        hermes_home = Path(self.env["HERMES_HOME"])
+        pdir = hermes_home / "plugins/quiet-session-reset"
+        commit1 = "1" * 40
+        archive1 = self._make_plugin_archive(commit1, "quiet-session-reset", "1.3.1", {
+            "plugin.yaml": b"name: quiet-session-reset\nversion: 1.3.1\n",
+            "__init__.py": b"V = 1\n",
+            "old_mod.py": b"OLD = 1\n",
+        })
+        code, _ = self._run_plugin_module(["plugin-install", "quiet-session-reset", "--commit", commit1, "--yes"], archive1)
+        self.assertEqual(code, 0)
+
+        # --force always rejected
+        code, err = self._run_plugin_module(["plugin-install", "quiet-session-reset", "--commit", commit1, "--yes", "--force"], archive1)
+        self.assertEqual(code, 1)
+        self.assertIn("force", err["error"].lower())
+
+        # Local modification blocks update
+        (pdir / "__init__.py").write_text("V = 999\n", encoding="utf-8")
+        commit2 = "2" * 40
+        archive2 = self._make_plugin_archive(commit2, "quiet-session-reset", "1.3.2", {
+            "plugin.yaml": b"name: quiet-session-reset\nversion: 1.3.2\n",
+            "__init__.py": b"V = 2\n",
+            "old_mod.py": b"OLD = 1\n",
+        })
+        code, blocked = self._run_plugin_module(["plugin-install", "quiet-session-reset", "--commit", commit2, "--yes"], archive2)
+        self.assertEqual(code, 3)
+        self.assertIn("blocked", blocked)
+
+        # Restore local file, then remove old_mod.py upstream -> source_deleted blocks
+        (pdir / "__init__.py").write_text("V = 1\n", encoding="utf-8")
+        commit3 = "3" * 40
+        archive3 = self._make_plugin_archive(commit3, "quiet-session-reset", "1.3.3", {
+            "plugin.yaml": b"name: quiet-session-reset\nversion: 1.3.3\n",
+            "__init__.py": b"V = 3\n",
+        })
+        code, blocked = self._run_plugin_module(["plugin-install", "quiet-session-reset", "--commit", commit3, "--yes"], archive3)
+        self.assertEqual(code, 3)
+        self.assertIn("reconciliation", str(blocked).lower())
+        self.assertTrue((pdir / "old_mod.py").exists())
+
+    def test_plugin_install_rejects_unlisted_and_source_dir(self):
+        commit = "4" * 40
+        archive = self._make_plugin_archive(commit, "billing-balance", "3.2.2", {
+            "plugin.yaml": b"name: billing-balance\nversion: 3.2.2\n",
+        })
+        code, err = self._run_plugin_module(["plugin-install", "evil-plugin", "--commit", commit, "--yes"], archive)
+        self.assertEqual(code, 1)
+        self.assertIn("allowlisted", err["error"].lower())
+
+        spec = importlib.util.spec_from_file_location("updater_plugin_srcdir_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.SOURCE_DIR = str(self.src)
+        module.ROOT = self.root
+        module.STATE_DIR = Path(self.env["BOT_HELP_STATE_DIR"])
+        module.STATE_FILE = module.STATE_DIR / "state.json"
+        module.HERMES_HOME = Path(self.env["HERMES_HOME"])
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            try:
+                module.main(["plugin-install", "billing-balance", "--commit", commit, "--yes"])
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        err = json.loads(buf.getvalue())
+        self.assertEqual(code, 1)
+        self.assertIn("prohibited", err["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

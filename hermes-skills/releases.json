@@ -2,6 +2,20 @@
   "schema_version": 1,
   "releases": [
     {
+      "id": "2026-12-29-common-skills-1",
+      "date": "2026-12-29",
+      "changes": [
+        "Полуавтоматическое обновление разрешённых плагинов с бэкапом, проверкой синтаксиса и откатом по явному согласию владельца; автоперезапуск отключён."
+      ],
+      "skills": [
+        {
+          "name": "bot-help",
+          "version": "1.4.0",
+          "changes": "Добавлены plugin-diff, plugin-install и plugin-rollback с бэкапом, проверкой plugin.yaml/ast.parse и транзакционным откатом без автоперезапуска."
+        }
+      ]
+    },
+    {
       "id": "2026-12-28-common-skills-3",
       "date": "2026-12-28",
       "changes": [

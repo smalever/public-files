@@ -1,7 +1,7 @@
 author: Viktor Filatov
 source: https://github.com/smalever/public-files
 license: CC-BY-4.0 (по умолчанию; исключения указаны в навыках)
-updated: '2026-12-28'
+updated: '2026-12-29'
 skills:
 - name: finance
   title: Личные финансы
@@ -179,12 +179,11 @@ skills:
   target: skills-custom/research/web-search-fallbacks
 - name: bot-help
   title: Справка и обновления
-  summary: Справка, каталог и новости; локальные изменения блокируют обновление. Установка отдельно согласуется
-    с владельцем.
-  version: 1.3.1
+  summary: Справка, каталог и новости; установка навыков и разрешённых плагинов с бэкапом и откатом по согласию владельца (без автоперезапуска).
+  version: 1.4.0
   created: 2026-10-01
-  updated: '2026-12-28'
-  changes: Просмотр новостей и локальных изменений не требует права на запись общих файлов.
+  updated: '2026-12-29'
+  changes: Добавлены plugin-diff, plugin-install и plugin-rollback с бэкапом, проверкой plugin.yaml/ast.parse и транзакционным откатом без автоперезапуска.
   path: skills/bot-help
   target: skills-custom/notes/bot-help
   python:
