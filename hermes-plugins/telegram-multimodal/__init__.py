@@ -31,10 +31,13 @@ MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_PDF_BYTES = 20 * 1024 * 1024
 PDF_ATTEMPTS = 2
+PDF_FALLBACK_ATTEMPTS = 2
 _PDF_END = "<<<END_OF_PDF>>>"
 MAX_YOUTUBE_URLS = 3
 IMAGE_MAX_TOKENS = 16384
 YOUTUBE_MAX_TOKENS = 16384
+YOUTUBE_PRIMARY_ATTEMPTS = 2
+YOUTUBE_FALLBACK_ATTEMPTS = 2
 IMAGE_PRIMARY_ATTEMPTS = 2
 IMAGE_FALLBACK_ATTEMPTS = 2
 _CTX = None
@@ -126,12 +129,14 @@ _YOUTUBE_TRANSCRIPT_PROMPT = """Ниже переданы метаданные �
 3. Ответные детали по запросу пользователя (если пользователь задал конкретный вопрос)."""
 
 DEFAULT_MULTIMODAL_MODEL = "google/gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODEL = ""
 AUDIO_MAX_TOKENS = 8192
 MULTIMODAL_TASK = "telegram_multimodal"
+MULTIMODAL_FALLBACK_TASK = "telegram_multimodal_fallback"
 WAV_BYTES_PER_SECOND = 32000
 _WAV_HEADER_BUDGET = 78
 MAX_YOUTUBE_AUDIO_SECONDS = (MAX_AUDIO_BYTES - 4096) // WAV_BYTES_PER_SECOND
-PRIMARY_ATTEMPTS = 3
+PRIMARY_ATTEMPTS = 2
 FALLBACK_ATTEMPTS = 2
 
 _MIME_BY_FORMAT = {
@@ -462,13 +467,14 @@ async def _request_analysis(
     *,
     max_tokens: int,
     purpose: str,
+    task: str = MULTIMODAL_TASK,
     rejection_checker: Callable[[str], bool] = _is_hallucinated_empty_audio,
 ) -> str:
     result = await _CTX.llm.acomplete(
         messages=[{"role": "user", "content": [
             {"type": "text", "text": prompt}, media_part,
         ]}],
-        task=MULTIMODAL_TASK,
+        task=task,
         temperature=0.0,
         max_tokens=max_tokens,
         timeout=300,
@@ -505,41 +511,51 @@ async def _recognize_pdf(part: dict, user_hint: str) -> str:
     if user_hint:
         prompt += f"\nЗапрос пользователя для фокуса (не отменяет проверку страниц): {user_hint}"
 
-    async def call(prompt_text: str) -> str:
+    async def call(prompt_text: str, task: str = MULTIMODAL_TASK) -> str:
         text = await _request_analysis(
             part, prompt_text, max_tokens=16384,
-            purpose="telegram.multimodal-pdf", rejection_checker=lambda s: not s,
+            purpose="telegram.multimodal-pdf", task=task, rejection_checker=lambda s: not s,
         )
         body, _, ending = text.strip().rpartition("\n")
         if ending.strip() != _PDF_END or not body.strip():
             return ""
         return body.strip()
 
-    return await _run_cascade("pdf", (("full", prompt, PDF_ATTEMPTS),), call)
+    stages = (
+        ("full", prompt, PDF_ATTEMPTS, MULTIMODAL_TASK),
+        ("fallback-full", prompt, PDF_FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
+    )
+    return await _run_cascade("pdf", stages, call)
 
 
 async def _run_cascade(kind: str, stages, call) -> str:
-    """Run ``call(prompt)`` through (stage, prompt, attempts) tuples; empty/rejected replies are retried."""
+    """Run ``call(prompt, task)`` (or ``call(prompt)`` for 3-tuples) through stages; empty/rejected replies are retried."""
     last_error = None
-    for stage, prompt, attempts in stages:
+    for entry in stages:
+        if len(entry) == 4:
+            stage, prompt, attempts, task = entry
+        else:
+            stage, prompt, attempts = entry
+            task = MULTIMODAL_TASK
         for attempt in range(1, attempts + 1):
             try:
-                text = await call(prompt)
+                text = await call(prompt, task) if len(entry) == 4 else await call(prompt)
             except Exception as exc:
                 last_error = exc
                 logger.warning(
-                    "telegram-multimodal: %s %s attempt %d/%d failed: %s", kind, stage, attempt, attempts, exc,
+                    "telegram-multimodal: %s %s [%s] attempt %d/%d failed: %s",
+                    kind, stage, task, attempt, attempts, exc,
                 )
                 continue
             if text:
                 logger.info(
-                    "telegram-multimodal: %s %s prompt succeeded on attempt %d/%d (%d chars)",
-                    kind, stage, attempt, attempts, len(text),
+                    "telegram-multimodal: %s %s [%s] prompt succeeded on attempt %d/%d (%d chars)",
+                    kind, stage, task, attempt, attempts, len(text),
                 )
                 return text
             logger.warning(
-                "telegram-multimodal: %s %s attempt %d/%d returned empty/rejected content",
-                kind, stage, attempt, attempts,
+                "telegram-multimodal: %s %s [%s] attempt %d/%d returned empty/rejected content",
+                kind, stage, task, attempt, attempts,
             )
     if last_error:
         raise RuntimeError(f"{kind} model error after all attempts: {last_error}") from last_error
@@ -554,20 +570,23 @@ async def _analyze_with_profile_model(
     purpose: str = "telegram.multimodal-audio",
     extra_header: str = "",
 ) -> str:
-    """Full analysis first, then a simplified prompt; empty replies and rejections are retried."""
+    """Primary model first, then fallback model with full and simplified prompts."""
     if _CTX is None:
         raise RuntimeError("plugin context is not initialized")
 
     suffix = f"\n\n{extra_header}" if extra_header else ""
     stages = (
-        ("full", _ANALYSIS_PROMPT + suffix, PRIMARY_ATTEMPTS),
-        ("simplified", _FALLBACK_PROMPT + suffix, FALLBACK_ATTEMPTS),
+        ("full", _ANALYSIS_PROMPT + suffix, PRIMARY_ATTEMPTS, MULTIMODAL_TASK),
+        ("fallback-full", _ANALYSIS_PROMPT + suffix, FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
+        ("fallback-simplified", _FALLBACK_PROMPT + suffix, FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
     )
 
     media_part = await _prepare_audio_input(data, audio_format)
 
-    async def call(prompt):
-        return await _request_analysis(media_part, prompt, max_tokens=AUDIO_MAX_TOKENS, purpose=purpose)
+    async def call(prompt, task=MULTIMODAL_TASK):
+        return await _request_analysis(
+            media_part, prompt, max_tokens=AUDIO_MAX_TOKENS, purpose=purpose, task=task,
+        )
 
     return await _run_cascade("audio", stages, call)
 
@@ -585,7 +604,7 @@ async def _analyze_image_with_model(
     mime_type: str | None = None,
     user_hint: str = "",
 ) -> str:
-    """Image analysis cascade via the pinned multimodal model."""
+    """Image analysis cascade: primary model first, then fallback model."""
     if _CTX is None:
         raise RuntimeError("plugin context is not initialized")
 
@@ -593,15 +612,17 @@ async def _analyze_image_with_model(
     media_part = _prepare_image_input(data, actual_mime)
     hint = _hint_block(user_hint)
     stages = (
-        ("full", _IMAGE_ANALYSIS_PROMPT + hint, IMAGE_PRIMARY_ATTEMPTS),
-        ("simplified", _IMAGE_FALLBACK_PROMPT + hint, IMAGE_FALLBACK_ATTEMPTS),
+        ("full", _IMAGE_ANALYSIS_PROMPT + hint, IMAGE_PRIMARY_ATTEMPTS, MULTIMODAL_TASK),
+        ("fallback-full", _IMAGE_ANALYSIS_PROMPT + hint, IMAGE_FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
+        ("fallback-simplified", _IMAGE_FALLBACK_PROMPT + hint, IMAGE_FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
     )
 
-    async def call(prompt):
+    async def call(prompt, task=MULTIMODAL_TASK):
         return await _request_analysis(
             media_part, prompt,
             max_tokens=IMAGE_MAX_TOKENS,
             purpose="telegram.multimodal-image",
+            task=task,
             rejection_checker=_is_hallucinated_empty_image,
         )
 
@@ -625,25 +646,41 @@ async def _summarize_youtube_transcript(
     payload = "\n".join(meta_lines) + "\n\nСубтитры:\n" + transcript
 
     last_error = None
-    for attempt in range(1, 3):
-        try:
-            res = await _CTX.llm.acomplete(
-                messages=[
-                    {"role": "system", "content": _YOUTUBE_TRANSCRIPT_PROMPT},
-                    {"role": "user", "content": payload},
-                ],
-                task=MULTIMODAL_TASK,
-                temperature=0.1,
-                max_tokens=YOUTUBE_MAX_TOKENS,
-                timeout=180,
-                purpose="telegram.multimodal-youtube",
-            )
-            text = str(getattr(res, "text", "") or "").strip()
-            if text:
-                return text
-        except Exception as exc:
-            last_error = exc
-            logger.warning("telegram-multimodal: youtube summary attempt %d/2 failed: %s", attempt, exc)
+    stages = (
+        (YOUTUBE_PRIMARY_ATTEMPTS, MULTIMODAL_TASK),
+        (YOUTUBE_FALLBACK_ATTEMPTS, MULTIMODAL_FALLBACK_TASK),
+    )
+    for attempts, task in stages:
+        for attempt in range(1, attempts + 1):
+            try:
+                res = await _CTX.llm.acomplete(
+                    messages=[
+                        {"role": "system", "content": _YOUTUBE_TRANSCRIPT_PROMPT},
+                        {"role": "user", "content": payload},
+                    ],
+                    task=task,
+                    temperature=0.1,
+                    max_tokens=YOUTUBE_MAX_TOKENS,
+                    timeout=180,
+                    purpose="telegram.multimodal-youtube",
+                )
+                text = str(getattr(res, "text", "") or "").strip()
+                if text:
+                    logger.info(
+                        "telegram-multimodal: youtube summary [%s] succeeded on attempt %d/%d (%d chars)",
+                        task, attempt, attempts, len(text),
+                    )
+                    return text
+                logger.warning(
+                    "telegram-multimodal: youtube summary [%s] attempt %d/%d returned empty content",
+                    task, attempt, attempts,
+                )
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "telegram-multimodal: youtube summary [%s] attempt %d/%d failed: %s",
+                    task, attempt, attempts, exc,
+                )
     if last_error:
         raise RuntimeError(f"youtube model error: {last_error}") from last_error
     raise RuntimeError("youtube model returned empty summary")
@@ -1001,11 +1038,19 @@ def register(ctx) -> None:
         description="Telegram audio, image, PDF and YouTube analysis",
         defaults={"provider": "main", "model": DEFAULT_MULTIMODAL_MODEL, "timeout": 300},
     )
+    ctx.register_auxiliary_task(
+        MULTIMODAL_FALLBACK_TASK,
+        display_name="Telegram multimodal fallback",
+        description="Fallback model for Telegram audio, image, PDF and YouTube analysis",
+        defaults={"provider": "main", "model": DEFAULT_FALLBACK_MODEL, "timeout": 300},
+    )
     ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch_handler)
 
     # Adapter-level interception runs before gateway authorization and is disabled.
     logger.info(
         "telegram-multimodal registered (hook: pre_gateway_dispatch): owner Telegram DM audio, images, "
-        "PDFs and YouTube links are converted to text; model is configured by auxiliary.%s.model (audio: input_audio/MP3)",
+        "PDFs and YouTube links are converted to text; models are configured by auxiliary.%s.model "
+        "and auxiliary.%s.model (audio: input_audio/MP3)",
         MULTIMODAL_TASK,
+        MULTIMODAL_FALLBACK_TASK,
     )
