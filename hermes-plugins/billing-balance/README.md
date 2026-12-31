@@ -12,7 +12,7 @@ Requires a Hermes gateway with Python 3.10+ and plugin command registration supp
 
 Set `BILLING_BASE_URL` to your service's HTTPS origin (no path, query, or embedded credentials) and store `NEWAPI_BALANCE_PAT` securely in the gateway environment; the PAT needs wallet-owner `profile:read` access. No endpoint is configured by default. Requests do not follow redirects. Avoid exposing credentials in logs or chat. `/balance` performs live HTTP requests when invoked.
 
-Migration: if `NEWAPI_BASE_URL` contains an API path such as `/v1`, leave it unchanged for other consumers. Set `BILLING_BASE_URL` separately to the same service's HTTPS origin, omitting `/v1`. There is no fallback to `NEWAPI_BASE_URL`.
+URL resolution (3.3.0): `BILLING_BASE_URL` (override) -> `config.yaml` (`providers.newapi.api`, then `model.base_url`) -> `NEWAPI_BASE_URL`. Trailing `/v1` is stripped to the origin. HTTPS is allowed for any valid host; HTTP is allowed only for internal hosts/IPs (private, loopback, link-local, NetBird/CGNAT `100.64.0.0/10`, `localhost`, `.local`/`.internal`/`.lan`/`.netbird.cloud`, or DNS resolving strictly to internal IPs).
 
 Prices are disabled by default. To opt in, set `BILLING_BALANCE_INCLUDE_PRICES=true` and provide `NEWAPI_API_KEY` for model availability; pricing uses the wallet PAT. Check your service's privacy and pricing semantics first. The command can show a balance even if prices are unavailable.
 

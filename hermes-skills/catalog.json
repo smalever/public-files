@@ -2,7 +2,7 @@
   "author": "Viktor Filatov",
   "source": "https://github.com/smalever/public-files",
   "license": "CC-BY-4.0 (по умолчанию; исключения указаны в навыках)",
-  "updated": "2026-12-29",
+  "updated": "2026-12-31",
   "skills": [
     {
       "name": "finance",
@@ -232,10 +232,10 @@
       "name": "notes-vault",
       "title": "Заметки",
       "summary": "Правила vault владельца: структура, frontmatter, индексы, наведение порядка в заметках.",
-      "version": "2.2.1",
+      "version": "2.3.0",
       "created": "2026-09-27",
-      "updated": "2026-12-28",
-      "changes": "Уточнены обработка авторских впечатлений и действия при отсутствии раздела.",
+      "updated": "2026-12-31",
+      "changes": "Добавлен справочник обсуждения рецензий (review-discussion.md), расширены режимы работы с авторскими впечатлениями и уточнено размещение заметок исследований в тематических разделах.",
       "path": "skills/notes-vault",
       "target": "skills-custom/notes/notes-vault",
       "files": [

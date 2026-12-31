@@ -1,9 +1,25 @@
 {
   "schema_version": 1,
   "plugins": [
-    {"name": "billing-balance", "version": "3.2.2", "changes": "Поддержка двух диапазонов цен и дополнительных компонентов; цены включаются отдельно."},
-    {"name": "quiet-session-reset", "version": "1.3.1", "changes": "Сброс сессии без случайной подсказки; первый публичный выпуск."},
-    {"name": "smart-image-gen", "version": "2.0.0", "changes": "Явный HTTPS-адрес провайдера и обязательная проверка локальных файлов перед отправкой."},
-    {"name": "telegram-multimodal", "version": "3.1.0", "changes": "Добавлена запасная auxiliary-задача telegram_multimodal_fallback с переключением после двух неудачных попыток на основной модели."}
+    {
+      "name": "billing-balance",
+      "version": "3.3.0",
+      "changes": "Автоподхват адреса New API из config.yaml (providers.newapi.api, model.base_url) и NEWAPI_BASE_URL с BILLING_BASE_URL как override; HTTP разрешён только для внутренних хостов/IP."
+    },
+    {
+      "name": "quiet-session-reset",
+      "version": "1.3.1",
+      "changes": "Сброс сессии без случайной подсказки; первый публичный выпуск."
+    },
+    {
+      "name": "smart-image-gen",
+      "version": "2.0.0",
+      "changes": "Явный HTTPS-адрес провайдера и обязательная проверка локальных файлов перед отправкой."
+    },
+    {
+      "name": "telegram-multimodal",
+      "version": "3.2.0",
+      "changes": "Число попыток на основной модели до переключения на telegram_multimodal_fallback увеличено с 2 до 3 для аудио, изображений, PDF и YouTube."
+    }
   ]
 }

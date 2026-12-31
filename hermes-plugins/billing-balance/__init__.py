@@ -1,4 +1,4 @@
-"""Hermes /balance 3.2.2: user wallet via profile:read PAT, without LLM.
+"""Hermes /balance 3.3.0: user wallet via profile:read PAT, without LLM.
 
 GET /api/user/self supplies quota and used_quota across all user keys.
 GET /api/status supplies quota_per_unit. Daily spend is not available.
@@ -8,13 +8,16 @@ Model availability uses the model key; pricing uses the wallet profile:read PAT.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -39,19 +42,57 @@ class PricesUnavailableError(RuntimeError):
     """Pricing catalog could not be loaded or validated."""
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_INTERNAL_SUFFIXES = (".local", ".internal", ".lan", ".netbird.cloud")
+
+
+def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if addr.is_private or addr.is_loopback or addr.is_link_local:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        return True
+    return False
+
+
+def _is_internal_host(hostname: str) -> bool:
+    host = hostname.rstrip(".").lower()
+    if not host:
+        return False
+    try:
+        return _is_internal_ip(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(_INTERNAL_SUFFIXES):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(info[4][0]))
+        except (ValueError, IndexError):
+            return False
+    return bool(addrs) and all(_is_internal_ip(addr) for addr in addrs)
+
+
 def _root(base_url: str) -> str:
     try:
         if (not base_url or any(ord(c) <= 32 or ord(c) == 127 for c in base_url)
                 or any(c in base_url for c in "\\%?#")):
             raise ValueError
         parts = urlsplit(base_url)
-        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-                or parts.password is not None or parts.path not in ("", "/")
+        if (parts.scheme not in ("https", "http") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.path not in ("", "/", "/v1", "/v1/")
                 or parts.query or parts.fragment or parts.port == 0
                 or parts.netloc.endswith(":")):
             raise ValueError
+        if parts.scheme == "http" and not _is_internal_host(parts.hostname):
+            raise ValueError
     except ValueError as error:
-        raise ValueError("BILLING_BASE_URL must be an HTTPS origin without credentials") from error
+        raise ValueError("New API URL must be an HTTPS origin or internal HTTP origin without credentials") from error
     return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
@@ -309,11 +350,41 @@ def _prices_enabled() -> bool:
     return os.environ.get(_PRICES_ENV, "").strip().lower() == "true"
 
 
+def _config_base_url() -> str:
+    home = Path(os.environ.get("HERMES_HOME") or "/opt/data")
+    cfg_path = home / "config.yaml"
+    if not cfg_path.is_file():
+        return ""
+    try:
+        import yaml
+        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    providers = data.get("providers")
+    if isinstance(providers, dict):
+        newapi = providers.get("newapi")
+        if isinstance(newapi, dict):
+            api = newapi.get("api")
+            if isinstance(api, str) and api.strip():
+                return api.strip()
+    model = data.get("model")
+    if isinstance(model, dict):
+        base_url = model.get("base_url")
+        if isinstance(base_url, str) and base_url.strip():
+            return base_url.strip()
+    return ""
+
+
 def _config() -> tuple[str, str]:
-    return (
-        os.environ.get("NEWAPI_BALANCE_PAT", "").strip(),
-        os.environ.get("BILLING_BASE_URL", ""),
+    pat = os.environ.get("NEWAPI_BALANCE_PAT", "").strip()
+    base_url = (
+        os.environ.get("BILLING_BASE_URL", "").strip()
+        or _config_base_url()
+        or os.environ.get("NEWAPI_BASE_URL", "").strip()
     )
+    return pat, base_url
 
 
 async def fetch_balance_report() -> dict[str, str]:
@@ -329,7 +400,7 @@ async def fetch_balance_report() -> dict[str, str]:
     try:
         _root(base_url)
     except ValueError as error:
-        raise RuntimeError("Баланс недоступен: проверьте BILLING_BASE_URL") from error
+        raise RuntimeError("Баланс недоступен: проверьте адрес New API (config.yaml / BILLING_BASE_URL)") from error
     payload = await asyncio.to_thread(_fetch_wallet, base_url, key)
     formatted = format_balance(payload, [], with_prices=False)
     return {
@@ -347,7 +418,7 @@ async def _handle_balance(raw_args: str) -> str:
     try:
         _root(base_url)
     except ValueError:
-        return "Баланс недоступен: проверьте BILLING_BASE_URL"
+        return "Баланс недоступен: проверьте адрес New API (config.yaml / BILLING_BASE_URL)"
     try:
         payload = await asyncio.to_thread(_fetch_wallet, base_url, key)
         model_key = os.environ.get("NEWAPI_API_KEY", "").strip()

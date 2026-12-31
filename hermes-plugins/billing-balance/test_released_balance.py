@@ -18,18 +18,35 @@ def fetch(items):
 
 class SecurityTest(unittest.TestCase):
     def test_origins(self):
-        for url in ['', 'http://example.test', 'https://user:secret@example.test',
-                    'https://example.test/v1', 'https://example.test?',
-                    'https://example.test#', 'https://example.test:99999',
-                    'https://example.test:0', 'https://example.test\\@evil.test',
-                    'https://example.test\n', 'https://%65xample.test']:
-            with self.subTest(url=url), self.assertRaises(ValueError):
-                b._root(url)
+        with patch.object(b.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 0))]):
+            for url in ['', 'http://example.test', 'https://user:secret@example.test',
+                        'https://example.test/api', 'https://example.test?',
+                        'https://example.test#', 'https://example.test:99999',
+                        'https://example.test:0', 'https://example.test\\@evil.test',
+                        'https://example.test\n', 'https://%65xample.test']:
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    b._root(url)
         self.assertEqual(b._root('https://example.test:443/'), 'https://example.test:443')
+        self.assertEqual(b._root('https://example.test/v1'), 'https://example.test')
+        self.assertEqual(b._root('http://100.64.0.10:3000/v1'), 'http://100.64.0.10:3000')
+        self.assertEqual(b._root('http://127.0.0.1:3000'), 'http://127.0.0.1:3000')
+        with patch.object(b.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('100.64.0.10', 0))]):
+            self.assertEqual(b._root('http://api-internal.example.test:3000/v1'), 'http://api-internal.example.test:3000')
 
-    def test_no_shared_url_fallback(self):
-        with patch.dict(os.environ, {'NEWAPI_BASE_URL': 'https://example.test/v1'}, clear=True):
-            self.assertEqual(b._config(), ('', ''))
+    def test_config_inheritance_and_fallback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.yaml'
+            cfg.write_text('model:\n  base_url: http://100.64.0.10:3000/v1\n', encoding='utf-8')
+            with patch.dict(os.environ, {'HERMES_HOME': td}, clear=True):
+                self.assertEqual(b._config(), ('', 'http://100.64.0.10:3000/v1'))
+            cfg.write_text('providers:\n  newapi:\n    api: https://example.test/v1\nmodel:\n  base_url: http://100.64.0.10:3000/v1\n', encoding='utf-8')
+            with patch.dict(os.environ, {'HERMES_HOME': td, 'NEWAPI_BASE_URL': 'https://env.example/v1'}, clear=True):
+                self.assertEqual(b._config(), ('', 'https://example.test/v1'))
+            with patch.dict(os.environ, {'HERMES_HOME': td, 'BILLING_BASE_URL': 'https://override.example'}, clear=True):
+                self.assertEqual(b._config(), ('', 'https://override.example'))
+        with patch.dict(os.environ, {'HERMES_HOME': '/nonexistent', 'NEWAPI_BASE_URL': 'https://example.test/v1'}, clear=True):
+            self.assertEqual(b._config(), ('', 'https://example.test/v1'))
 
     def test_redirect_refused(self):
         self.assertIsNone(b._NoRedirect().redirect_request(None, None, 302, '', {}, 'https://evil.test'))

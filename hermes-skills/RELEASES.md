@@ -1,5 +1,10 @@
 # Что нового
 
+## 2026-12-31-common-skills-1
+
+- **notes-vault 2.3.0** — Добавлен справочник обсуждения рецензий (`references/review-discussion.md`), расширены режимы работы с авторскими впечатлениями (диктовка, обсуждение, редактура) и уточнено размещение заметок исследований в тематических разделах.
+- **Плагины:** `billing-balance` 3.3.0 подхватывает адрес New API из `config.yaml` (`providers.newapi.api`, `model.base_url`) и `NEWAPI_BASE_URL` с `BILLING_BASE_URL` как override, разрешая HTTP только для внутренних хостов/IP. `telegram-multimodal` 3.2.0 делает 3 попытки на основной модели перед переключением на `telegram_multimodal_fallback`.
+
 ## 2026-12-29-common-skills-1
 
 - **bot-help 1.4.0** — Добавлены `plugin-diff`, `plugin-install` и `plugin-rollback` для разрешённых плагинов (`billing-balance`, `quiet-session-reset`, `smart-image-gen`, `telegram-multimodal`) с бэкапом, проверкой `plugin.yaml` и `ast.parse` и транзакционным откатом. Новости `check` остаются read-only, установка — только по явному «да» владельца, без автоперезапуска Hermes.

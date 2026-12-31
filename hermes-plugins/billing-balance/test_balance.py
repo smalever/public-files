@@ -280,18 +280,29 @@ class PricesTest(unittest.TestCase):
         self.assertIn('Цены моделей, USD', text)
         self.assertIn('chat\n  0.1 / 0.2', text)
 
-    def test_command_and_report_require_billing_origin_before_http(self):
-        for origin in (None, 'http://example.test', 'https://example.test/v1'):
+    def test_command_and_report_reject_invalid_origin_before_http(self):
+        for origin in ('http://example.test', 'https://example.test/api', ''):
             with self.subTest(origin=origin):
-                config = {'NEWAPI_BALANCE_PAT': 'wallet-pat', 'NEWAPI_BASE_URL': ORIGIN}
-                if origin is not None:
-                    config['BILLING_BASE_URL'] = origin
-                with patch.dict(os.environ, config, clear=True), patch.object(b, '_get_json') as get:
+                config = {'NEWAPI_BALANCE_PAT': 'wallet-pat', 'BILLING_BASE_URL': origin}
+                with patch.dict(os.environ, config, clear=True),                      patch.object(b, '_config_base_url', return_value=''),                      patch.object(b.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 0))]),                      patch.object(b, '_get_json') as get:
                     self.assertEqual(asyncio.run(b._handle_balance('')),
-                                     'Баланс недоступен: проверьте BILLING_BASE_URL')
-                    with self.assertRaisesRegex(RuntimeError, 'проверьте BILLING_BASE_URL'):
+                                     'Баланс недоступен: проверьте адрес New API (config.yaml / BILLING_BASE_URL)')
+                    with self.assertRaisesRegex(RuntimeError, 'проверьте адрес New API'):
                         asyncio.run(b.fetch_balance_report())
                 get.assert_not_called()
+
+    def test_command_inherits_internal_url_from_config_yaml(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.yaml'
+            cfg.write_text('providers:\n  newapi:\n    api: http://api-internal.example.test:3000/v1\n', encoding='utf-8')
+            with patch.dict(os.environ, {'NEWAPI_BALANCE_PAT': 'wallet-pat', 'HERMES_HOME': td}, clear=True),                  patch.object(b.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('100.64.0.10', 0))]),                  patch.object(b, '_get_json', side_effect=WALLET_RESPONSES) as get:
+                text = asyncio.run(b._handle_balance(''))
+        self.assertEqual(get.call_args_list, [
+            call('http://api-internal.example.test:3000/api/user/self', 'wallet-pat'),
+            call('http://api-internal.example.test:3000/api/status', None),
+        ])
+        self.assertIn('Остаток кошелька: $2.00', text)
 
 
 if __name__ == '__main__':

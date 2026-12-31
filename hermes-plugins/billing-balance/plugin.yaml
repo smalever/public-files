@@ -1,10 +1,7 @@
 name: billing-balance
-version: "3.2.2"
+version: "3.3.0"
 description: Deterministic /balance from New API user wallet without LLM fallthrough
 requires_env:
   - name: NEWAPI_BALANCE_PAT
     description: New API user PAT with profile:read scope (wallet owner)
     secret: true
-  - name: BILLING_BASE_URL
-    description: HTTPS origin of the New API service
-    secret: false

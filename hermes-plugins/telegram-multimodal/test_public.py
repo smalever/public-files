@@ -213,14 +213,14 @@ class MediaReadTests(TestCase):
         self.assertEqual([c.args[1] for c in read.call_args_list], [3])
         self.assertEqual(m._read_cached_media(file, self.root, 4, ValueError)[1], b'abcd')
 
-    def test_fallback_task_invoked_after_two_primary_failures(self):
+    def test_fallback_task_invoked_after_three_primary_failures(self):
         pdf = self.root / 'retry.pdf'
         pdf.write_bytes(b'%PDF-synthetic')
         seen_tasks = []
 
         async def complete(**kwargs):
             seen_tasks.append(kwargs.get('task'))
-            if len(seen_tasks) <= 2:
+            if len(seen_tasks) <= 3:
                 raise RuntimeError('primary down')
             return SimpleNamespace(text='Страница 1: ок\n<<<END_OF_PDF>>>')
 
@@ -229,6 +229,7 @@ class MediaReadTests(TestCase):
             text = self.dispatch((pdf, 'application/pdf'))
         self.assertIn('Страница 1: ок', text)
         self.assertEqual(seen_tasks, [
+            'telegram_multimodal',
             'telegram_multimodal',
             'telegram_multimodal',
             'telegram_multimodal_fallback',
