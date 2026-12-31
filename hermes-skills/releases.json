@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "id": "2026-12-31-common-skills-2",
+      "date": "2026-12-31",
+      "changes": [
+        "Выпущен smart-image-gen 2.0.1: разрешены внутренние HTTP-адреса провайдера (private/loopback/CGNAT и внутренний DNS), публичные хосты остаются HTTPS-only."
+      ],
+      "skills": []
+    },
+    {
       "id": "2026-12-31-common-skills-1",
       "date": "2026-12-31",
       "changes": [

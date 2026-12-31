@@ -15,6 +15,8 @@ config.yaml and takes effect immediately without restarting the gateway.
 from __future__ import annotations
 
 import base64
+import ipaddress
+import socket
 import datetime
 import io
 import json
@@ -315,14 +317,54 @@ def _get_secret(name: str) -> str:
     return str(os.environ.get(name, "") or "").strip()
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_INTERNAL_SUFFIXES = (".local", ".internal", ".lan", ".netbird.cloud")
+
+
+def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if addr.is_private or addr.is_loopback or addr.is_link_local:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        return True
+    return False
+
+
+def _is_internal_host(hostname: str) -> bool:
+    host = hostname.rstrip(".").lower()
+    if not host:
+        return False
+    try:
+        return _is_internal_ip(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(_INTERNAL_SUFFIXES):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(info[4][0]))
+        except (ValueError, IndexError):
+            return False
+    return bool(addrs) and all(_is_internal_ip(addr) for addr in addrs)
+
+
 def _valid_endpoint(base_url: str) -> bool:
     try:
         if not isinstance(base_url, str) or any(c.isspace() or ord(c) < 32 for c in base_url):
             return False
         url = urlsplit(base_url)
-        return bool(url.scheme.lower() == "https" and url.hostname and url.port != 0
-                    and url.username is None and url.password is None
-                    and not url.query and not url.fragment and "\\" not in base_url)
+        scheme = url.scheme.lower()
+        if not (scheme in ("https", "http") and url.hostname and url.port != 0
+                and url.username is None and url.password is None
+                and not url.query and not url.fragment and "\\" not in base_url):
+            return False
+        if scheme == "http" and not _is_internal_host(url.hostname):
+            return False
+        return True
     except ValueError:
         return False
 

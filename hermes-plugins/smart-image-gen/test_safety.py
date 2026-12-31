@@ -50,3 +50,12 @@ class SafetyTests(TestCase):
         client.get.return_value.json.return_value = {'data': [{'id': 'test-model'}]}
         self.assertEqual(m.fetch_available_models('https://example.test/v1', 'secret', client=client), {'test-model'})
         self.assertEqual(client.get.call_args.args[0], 'https://example.test/v1/models')
+
+    def test_internal_http_allowed_public_http_rejected(self):
+        self.assertTrue(m._valid_endpoint("https://example.test/v1"))
+        self.assertTrue(m._valid_endpoint("http://100.64.0.10:3000/v1"))
+        self.assertTrue(m._valid_endpoint("http://127.0.0.1:3000/v1"))
+        with mock.patch.object(m.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]):
+            self.assertFalse(m._valid_endpoint("http://public.example.test/v1"))
+        with mock.patch.object(m.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("100.64.0.10", 0))]):
+            self.assertTrue(m._valid_endpoint("http://internal.example.test:3000/v1"))
