@@ -1,7 +1,7 @@
 author: Viktor Filatov
 source: https://github.com/smalever/public-files
 license: CC-BY-4.0 (по умолчанию; исключения указаны в навыках)
-updated: '2026-12-31'
+updated: '2027-01-01'
 skills:
 - name: finance
   title: Личные финансы
@@ -223,11 +223,11 @@ skills:
   target: skills-custom/google-tasks
 - name: image-generation
   title: Генерация изображений
-  summary: Создание и редактирование изображений доступным инструментом без привязки к модели.
-  version: 1.1.0
-  created: '2026-12-28'
-  updated: '2026-12-28'
-  changes: Публичная инструкция без зависимости от приватного плагина.
+  summary: Создание и редактирование изображений через smart-image-gen (flare, sunburst, gemini-nano-banana-3) и управление моделью.
+  version: 2.0.0
+  created: 2026-12-28
+  updated: '2027-01-01'
+  changes: Переписан под smart-image-gen 2.1.0 (gemini-nano-banana-3 с поддержкой прозрачного PNG, обновлённая матрица выбора моделей и каноническая структура).
   path: skills/image-generation
   target: skills-custom/image-generation
 - name: self-employed-docs

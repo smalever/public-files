@@ -24,7 +24,7 @@ GENERATE_IMAGE_SCHEMA: Dict[str, Any] = {
         "Generate or edit an image using one of the 3 New API models: "
         "`gpt-image-2.6-flare` (fast, budget, transparent PNG, drafts/icons), "
         "`gpt-image-2.6-sunburst` (highest detail, dense typography/infographics, precise photo edits), "
-        "or `gemini-3.1-flash-image` (Nano Banana 2: fast photorealism, posters, wide 4:1/16:9 banners, conversational scene edits). "
+        "or `gemini-nano-banana-3` (Nano Banana 3: fast photorealism, Cyrillic posters, wide 16:9/21:9/4:1 banners, transparent PNG, conversational scene edits). "
         "Respects the user's pinned default model automatically unless `override_pinned=true` is passed for a one-off request. "
         "Returns `image` and `media_tag` (`MEDIA:/abs/path`) — include the `MEDIA:<path>` line verbatim in your reply so Telegram sends the image natively."
     ),
@@ -43,13 +43,13 @@ GENERATE_IMAGE_SCHEMA: Dict[str, Any] = {
                     "auto",
                     "gpt-image-2.6-flare",
                     "gpt-image-2.6-sunburst",
-                    "gemini-3.1-flash-image",
+                    "gemini-nano-banana-3",
                 ],
                 "description": (
                     "Target model when preference is `auto` (or for one-off override). "
                     "Choose `gpt-image-2.6-flare` for fast/budget/transparent icons, "
                     "`gpt-image-2.6-sunburst` for dense infographics/fine detail/precise edits, "
-                    "`gemini-3.1-flash-image` for fast photorealism/posters/wide banners (4:1, 16:9)/scene re-lighting."
+                    "`gemini-nano-banana-3` for fast photorealism/Cyrillic posters/wide banners (16:9, 21:9, 4:1)/transparent stickers/scene re-lighting."
                 ),
             },
             "override_pinned": {
@@ -63,7 +63,7 @@ GENERATE_IMAGE_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Desired aspect ratio: `1:1` (square), `16:9` (landscape), `9:16` (portrait), "
-                    "`3:2`, `2:3`, `4:3`, `3:4`, or panoramic `4:1`, `1:4`, `8:1`, `1:8`, `21:9` (panoramic best on gemini-3.1-flash-image)."
+                    "`3:2`, `2:3`, `4:3`, `3:4`, or panoramic `4:1`, `1:4`, `8:1`, `1:8`, `21:9` (panoramic best on gemini-nano-banana-3)."
                 ),
             },
             "size": {
@@ -83,7 +83,7 @@ GENERATE_IMAGE_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "enum": ["auto", "opaque", "transparent"],
                 "description": (
-                    "Use `transparent` for cut-out PNG icons/stickers (supported on OpenAI `flare` and `sunburst` only)."
+                    "Use `transparent` for cut-out RGBA PNG icons/stickers (supported on `flare`, `sunburst`, and `gemini-nano-banana-3`)."
                 ),
             },
             "reference_images": {
@@ -115,7 +115,7 @@ IMAGE_MODEL_SETTINGS_SCHEMA: Dict[str, Any] = {
             "model": {
                 "type": "string",
                 "description": (
-                    "Required for `set_pinned`. Accepts exact ID (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-3.1-flash-image`) or alias (`flare`, `sunburst`, `nano`)."
+                    "Required for `set_pinned`. Accepts exact ID (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3`) or alias (`flare`, `sunburst`, `nano`)."
                 ),
             },
         },

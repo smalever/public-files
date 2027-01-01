@@ -2,6 +2,20 @@
   "schema_version": 1,
   "releases": [
     {
+      "id": "2027-01-01-common-skills-1",
+      "date": "2027-01-01",
+      "changes": [
+        "Выпущен smart-image-gen 2.1.0: переход с gemini-3.1-flash-image на gemini-nano-banana-3 (Nano Banana 3) с поддержкой прозрачного RGBA PNG; устаревшие закрепления сбрасываются на auto."
+      ],
+      "skills": [
+        {
+          "name": "image-generation",
+          "version": "2.0.0",
+          "changes": "Переписан под smart-image-gen 2.1.0 (gemini-nano-banana-3 с поддержкой прозрачного PNG, обновлённая матрица выбора моделей и каноническая структура)."
+        }
+      ]
+    },
+    {
       "id": "2026-12-31-common-skills-2",
       "date": "2026-12-31",
       "changes": [

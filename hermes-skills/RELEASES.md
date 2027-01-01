@@ -1,5 +1,10 @@
 # Что нового
 
+## 2027-01-01-common-skills-1
+
+- **image-generation 2.0.0** — Переписан под `smart-image-gen` 2.1.0: выбор между `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` и `gemini-nano-banana-3` (включая прозрачный RGBA PNG), компактная каноническая структура.
+- **Плагины:** `smart-image-gen` 2.1.0 переводит Gemini-ветку с `gemini-3.1-flash-image` на `gemini-nano-banana-3` (Nano Banana 3) и включает `supports_transparent=True` с подстановкой промпт-инструкции для RGBA PNG; прежние закрепления `gemini-3.1-flash-image` сбрасываются на `auto`.
+
 ## 2026-12-31-common-skills-2
 
 - **Плагины:** `smart-image-gen` 2.0.1 разрешает внутренние HTTP-адреса провайдера (private/loopback/link-local/CGNAT `100.64.0.0/10` и DNS, резолвящийся строго во внутренние IP); публичные хосты остаются строго HTTPS.

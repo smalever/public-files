@@ -13,8 +13,8 @@
     },
     {
       "name": "smart-image-gen",
-      "version": "2.0.1",
-      "changes": "Разрешены внутренние HTTP-адреса провайдера (private/loopback/CGNAT и внутренний DNS) при сохранении HTTPS-only для публичных хостов и проверки локальных файлов."
+      "version": "2.1.0",
+      "changes": "Переход с gemini-3.1-flash-image на gemini-nano-banana-3 (Nano Banana 3) с поддержкой прозрачного RGBA PNG через инструкцию в промпте; устаревшие закрепления сбрасываются на auto."
     },
     {
       "name": "telegram-multimodal",

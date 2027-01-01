@@ -59,3 +59,47 @@ class SafetyTests(TestCase):
             self.assertFalse(m._valid_endpoint("http://public.example.test/v1"))
         with mock.patch.object(m.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("100.64.0.10", 0))]):
             self.assertTrue(m._valid_endpoint("http://internal.example.test:3000/v1"))
+
+    def test_nano_banana_3_aliases_and_legacy_fallback_to_auto(self):
+        for alias in ("nano", "nb3", "nano-banana-3", "gemini-nano-banana-3"):
+            self.assertEqual(m.resolve_model_id(alias), "gemini-nano-banana-3", alias)
+        for legacy in ("nb2", "nano-banana-2", "nanobanana2", "gemini-3.1-flash-image"):
+            self.assertIsNone(m.resolve_model_id(legacy), legacy)
+        self.assertTrue(m.MODELS["gemini-nano-banana-3"].supports_transparent)
+        with tempfile.TemporaryDirectory() as home:
+            state_path = m.state_file_path(Path(home))
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text('{"mode": "pinned", "pinned_model": "gemini-3.1-flash-image"}', encoding='utf-8')
+            pref = m.load_preference(Path(home))
+            self.assertEqual(pref["mode"], "auto")
+            self.assertIsNone(pref["pinned_model"])
+
+    def test_gemini_transparent_injects_prompt_and_preserves_rgba_png(self):
+        buf = io.BytesIO()
+        Image.new('RGBA', (4, 4), (0, 255, 0, 0)).save(buf, format='PNG')
+        b64_png = base64.b64encode(buf.getvalue()).decode()
+        client = mock.Mock()
+        client.post.return_value.status_code = 200
+        client.post.return_value.headers = {}
+        client.post.return_value.json.return_value = {
+            'choices': [{'message': {'content': None, 'images': [{'image_url': {'url': f'data:image/png;base64,{b64_png}'}}]}}]
+        }
+        with tempfile.TemporaryDirectory() as home:
+            result = m.generate_image_request(
+                prompt='green oak leaf sticker',
+                model='gemini-nano-banana-3',
+                background='transparent',
+                base_url='https://example.test/v1',
+                api_key='secret',
+                client=client,
+                hermes_home=Path(home),
+            )
+            self.assertTrue(result['success'])
+            self.assertEqual(result['model'], 'gemini-nano-banana-3')
+            self.assertEqual(result['format'], 'PNG')
+            self.assertTrue(result['has_alpha'])
+            self.assertFalse(any('не поддерживает прозрачн' in w for w in result.get('warnings', [])))
+        sent_payload = client.post.call_args.kwargs['json']
+        sent_prompt = sent_payload['messages'][0]['content']
+        self.assertIn('RGBA PNG', sent_prompt)
+        self.assertEqual(client.post.call_args.args[0], 'https://example.test/v1/chat/completions')

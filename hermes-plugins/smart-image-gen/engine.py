@@ -5,7 +5,7 @@ Supports multi-model image generation and editing via a single New API endpoint:
     * gpt-image-2.6-flare
     * gpt-image-2.6-sunburst
 - Gemini Chat Completions image output (/v1/chat/completions):
-    * gemini-3.1-flash-image (Nano Banana 2)
+    * gemini-nano-banana-3 (Nano Banana 3)
 
 User preference ("auto" vs pinned model) lives in
 $HERMES_HOME/plugin-data/smart-image-gen/state.json so switching never touches
@@ -110,18 +110,18 @@ MODELS: Dict[str, ModelSpec] = {
         supports_quality=True,
         max_refs=16,
     ),
-    "gemini-3.1-flash-image": ModelSpec(
-        model_id="gemini-3.1-flash-image",
+    "gemini-nano-banana-3": ModelSpec(
+        model_id="gemini-nano-banana-3",
         protocol="gemini_chat",
         short_alias="nano",
         aliases=(
-            "nano", "banana", "nb2", "nano-banana-2", "nanobanana2",
-            "gemini", "flash-image", "gemini-3.1-flash-image",
+            "nano", "banana", "nb3", "nano-banana-3", "nanobanana3",
+            "gemini", "flash-image", "gemini-nano-banana-3",
         ),
-        label="Nano Banana 2 / Gemini 3.1 Flash Image (Google)",
-        summary="Быстрая (~11–20 с), сильный фотореализм, афиши, панорамы (4:1 / 16:9) и перерисовка фото в диалоге.",
-        pricing_hint="~$0.08–0.10 за генерацию",
-        supports_transparent=False,
+        label="Nano Banana 3 (Google Gemini)",
+        summary="Быстрая (~9–13 с), сильный фотореализм, афиши с кириллицей, панорамы (16:9 / 21:9 / 4:1), прозрачный PNG и перерисовка фото в диалоге.",
+        pricing_hint="~$0.05–0.08 за генерацию",
+        supports_transparent=True,
         supports_quality=False,
         max_refs=4,
     ),
@@ -130,7 +130,7 @@ MODELS: Dict[str, ModelSpec] = {
 MODEL_ORDER: Tuple[str, ...] = (
     "gpt-image-2.6-flare",
     "gpt-image-2.6-sunburst",
-    "gemini-3.1-flash-image",
+    "gemini-nano-banana-3",
 )
 
 _ALIAS_TO_ID: Dict[str, str] = {}
@@ -274,7 +274,7 @@ def choose_effective_model(
     if bg == "transparent":
         return "gpt-image-2.6-flare", "auto_fallback_transparent", notes
     if ar in GEMINI_EXTREME_RATIOS:
-        return "gemini-3.1-flash-image", "auto_fallback_panoramic", notes
+        return "gemini-nano-banana-3", "auto_fallback_panoramic", notes
     return DEFAULT_FALLBACK_MODEL, "auto_fallback_default", notes
 
 
@@ -500,7 +500,7 @@ def resolve_openai_size(aspect_ratio: Optional[str], size: Optional[str]) -> Tup
     if ar in GEMINI_EXTREME_RATIOS:
         return (
             "1536x1024" if ar in ("4:1", "8:1", "21:9") else "1024x1536",
-            f"Модели OpenAI не поддерживают экстремальные пропорции {ar} — использован ближайший формат (для панорам 4:1/8:1 лучше gemini-3.1-flash-image).",
+            f"Модели OpenAI не поддерживают экстремальные пропорции {ar} — использован ближайший формат (для панорам 4:1/8:1 лучше gemini-nano-banana-3).",
         )
     return "1024x1024", f"Нестандартное соотношение {aspect_ratio} для OpenAI — использован 1024x1024."
 
@@ -790,20 +790,28 @@ def generate_image_request(
             assistant_text = None
 
         elif spec.protocol == "gemini_chat":
-            if bg_clean == "transparent":
+            if bg_clean == "transparent" and not spec.supports_transparent:
                 warnings.append(
-                    "gemini-3.1-flash-image не поддерживает прозрачный альфа-канал "
+                    f"{eff_model} не поддерживает прозрачный альфа-канал "
                     "(для прозрачного фона выберите gpt-image-2.6-flare или gpt-image-2.6-sunburst)."
                 )
             if qual_clean and qual_clean != "auto":
                 warnings.append(
-                    f"Параметр quality={qual_clean} относится к моделям OpenAI и проигнорирован для gemini-3.1-flash-image."
+                    f"Параметр quality={qual_clean} относится к моделям OpenAI и проигнорирован для {eff_model}."
                 )
 
             gemini_ratio = resolve_gemini_aspect_ratio(aspect_ratio)
             final_prompt = prompt
-            if gemini_ratio and gemini_ratio not in prompt:
-                final_prompt = f"{prompt}\n\n[Требуемое соотношение сторон изображения: {gemini_ratio}.]"
+            if bg_clean == "transparent" and spec.supports_transparent:
+                low_p = final_prompt.lower()
+                if "transparent background" not in low_p and "прозрачн" not in low_p:
+                    final_prompt = (
+                        f"{final_prompt}\n\n"
+                        "[Isolated on a fully transparent background: true RGBA PNG with alpha transparency, "
+                        "no solid backdrop, no painted checkerboard.]"
+                    )
+            if gemini_ratio and gemini_ratio not in final_prompt:
+                final_prompt = f"{final_prompt}\n\n[Требуемое соотношение сторон изображения: {gemini_ratio}.]"
 
             if is_edit:
                 content_parts: Any = [{"type": "text", "text": final_prompt}]
@@ -945,7 +953,7 @@ def format_status_message(
         "• `/img_model auto` — вернуть умный автовыбор под задачу",
         "• `/img_model flare` — закрепить `gpt-image-2.6-flare`",
         "• `/img_model sunburst` — закрепить `gpt-image-2.6-sunburst`",
-        "• `/img_model nano` — закрепить `gemini-3.1-flash-image`",
+        "• `/img_model nano` — закрепить `gemini-nano-banana-3`",
         "Можно также просто написать в чате: «закрепи sunburst» или «верни автовыбор картинок».",
     ])
     return "\n".join(lines)
@@ -974,7 +982,7 @@ def handle_img_model_command(
         save_preference("auto", hermes_home=hermes_home)
         return (
             "🤖 Включён **автовыбор модели под задачу** (`auto`).\n"
-            "Бот сам подберёт оптимальную модель (`flare`, `sunburst` или `gemini-3.1-flash-image`) для каждого запроса."
+            "Бот сам подберёт оптимальную модель (`flare`, `sunburst` или `gemini-nano-banana-3`) для каждого запроса."
         )
 
     resolved = resolve_model_id(low)
@@ -994,5 +1002,5 @@ def handle_img_model_command(
         "• `/img_model auto` — автовыбор под задачу\n"
         "• `/img_model flare` — `gpt-image-2.6-flare`\n"
         "• `/img_model sunburst` — `gpt-image-2.6-sunburst`\n"
-        "• `/img_model nano` — `gemini-3.1-flash-image`"
+        "• `/img_model nano` — `gemini-nano-banana-3`"
     )
