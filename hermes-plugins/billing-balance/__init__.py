@@ -1,4 +1,4 @@
-"""Hermes /balance 3.3.0: user wallet via profile:read PAT, without LLM.
+"""Hermes /balance 3.3.1: user wallet via profile:read PAT, without LLM.
 
 GET /api/user/self supplies quota and used_quota across all user keys.
 GET /api/status supplies quota_per_unit. Daily spend is not available.
@@ -172,6 +172,9 @@ _TIER = re.compile(rf'\s*{_TIER_SUM}\s*', re.ASCII)
 _THRESHOLD = re.compile(
     rf'\s*len\s*<=\s*([1-9][0-9]{{0,8}}|0)\s*\?\s*{_TIER_SUM}\s*:\s*{_TIER_SUM}\s*', re.ASCII
 )
+_IMG_OUT_THRESHOLD = re.compile(
+    rf'\s*img_o\s*>\s*0\s*\?\s*{_TIER_SUM}\s*:\s*{_TIER_SUM}\s*', re.ASCII
+)
 _TOKEN_TERM = re.compile(
     rf'\s*(p|c|cr|cc|cc1h|cc12h|img|img_cr|ai|img_o)\s*\*\s*({_NUM})\s*(\+|\Z)', re.ASCII
 )
@@ -194,7 +197,14 @@ class _LengthTier(NamedTuple):
     has_extras: bool
 
 
-_PriceRow = tuple[str, str, str, str | _LengthTier]
+class _ImageOutputTier(NamedTuple):
+    img_out_rate: str
+    fallback_input: str
+    fallback_output: str
+    has_extras: bool
+
+
+_PriceRow = tuple[str, str, str, str | _LengthTier | _ImageOutputTier]
 
 
 def _bounded_rate(value: Any) -> Decimal | None:
@@ -216,7 +226,7 @@ def _format_rate(rate: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _sum_rates(body: str) -> tuple[str, str, bool] | None:
+def _sum_rate_map(body: str) -> dict[str, Decimal] | None:
     """Recognize a whole sum of distinct known fields, without evaluating it."""
     coefficients: dict[str, Decimal] = {}
     pos = 0
@@ -233,10 +243,18 @@ def _sum_rates(body: str) -> tuple[str, str, bool] | None:
         pos = term.end()
     if "p" not in coefficients or "c" not in coefficients:
         return None
+    return coefficients
+
+
+def _sum_rates(body: str) -> tuple[str, str, bool] | None:
+    """Recognize a whole sum of distinct known fields, without evaluating it."""
+    coefficients = _sum_rate_map(body)
+    if coefficients is None:
+        return None
     return _format_rate(coefficients["p"]), _format_rate(coefficients["c"]), len(coefficients) > 2
 
 
-def _token_rates(expr: str) -> tuple[str, str, str | _LengthTier] | None:
+def _token_rates(expr: str) -> tuple[str, str, str | _LengthTier | _ImageOutputTier] | None:
     if len(expr) > _MAX_FORMULA_LENGTH:
         return None
     threshold = _THRESHOLD.fullmatch(expr)
@@ -245,6 +263,23 @@ def _token_rates(expr: str) -> tuple[str, str, str | _LengthTier] | None:
         if below is None or above is None:
             return None
         return below[0], below[1], _LengthTier(int(threshold[1]), above[0], above[1], below[2] or above[2])
+    img_threshold = _IMG_OUT_THRESHOLD.fullmatch(expr)
+    if img_threshold:
+        split = _sum_rate_map(img_threshold[1])
+        fallback = _sum_rate_map(img_threshold[2])
+        if split is None or fallback is None or "img_o" not in split or "img_o" in fallback:
+            return None
+        has_extras = bool((split.keys() - {"p", "c", "img_o"}) or (fallback.keys() - {"p", "c"}))
+        return (
+            _format_rate(split["p"]),
+            _format_rate(split["c"]),
+            _ImageOutputTier(
+                _format_rate(split["img_o"]),
+                _format_rate(fallback["p"]),
+                _format_rate(fallback["c"]),
+                has_extras,
+            ),
+        )
     tier = _TIER.fullmatch(expr)
     rates = _sum_rates(tier[1] if tier else expr)
     if rates is not None:
@@ -276,7 +311,7 @@ def fetch_dynamic_prices(base_url: str, user_key: str) -> list[_PriceRow]:
         raise PricesUnavailableError("Тарифы временно недоступны.") from error
     if not allowed:
         return []
-    table: dict[str, tuple[str, str, str | _LengthTier]] = {}
+    table: dict[str, tuple[str, str, str | _LengthTier | _ImageOutputTier]] = {}
     try:
         pat, _ = _config()
         if not pat:
@@ -308,7 +343,7 @@ def format_prices(prices: list[_PriceRow]) -> list[str]:
         return (not bool(inp or out), Decimal(inp or out or '0'), Decimal(out or '0'), model.casefold())
 
     lines = ["", "Цены моделей, USD", "Токены: вход / выход за 1 млн", "Фикс: за запрос"]
-    if any(suffix == _BASE_ONLY or (isinstance(suffix, _LengthTier) and suffix.has_extras)
+    if any(suffix == _BASE_ONLY or (isinstance(suffix, (_LengthTier, _ImageOutputTier)) and suffix.has_extras)
            for _, _, _, suffix in prices):
         lines.append("$ Базовые ставки текста; доп. компоненты не показаны.")
     lines.append("")
@@ -321,6 +356,10 @@ def format_prices(prices: list[_PriceRow]) -> list[str]:
             marker = " $" if suffix.has_extras else ""
             lines.append(f"  len ≤ {limit}: {inp} / {out}; "
                          f"> {limit}: {suffix.above_input} / {suffix.above_output}{marker}")
+        elif isinstance(suffix, _ImageOutputTier):
+            marker = " $" if suffix.has_extras else ""
+            lines.append(f"  {inp} / {out}; img_o: {suffix.img_out_rate} "
+                         f"(fallback: {suffix.fallback_input} / {suffix.fallback_output}){marker}")
         elif suffix == _BASE_ONLY:
             lines.append(f"  {inp} / {out} $")
         elif inp or out:

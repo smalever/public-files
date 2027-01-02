@@ -291,6 +291,48 @@ class PricesTest(unittest.TestCase):
                         asyncio.run(b.fetch_balance_report())
                 get.assert_not_called()
 
+    def test_image_output_split_formulas(self):
+        data = [
+            {
+                'model_name': 'gemini-3.1-flash-image',
+                'billing_mode': 'tiered_expr',
+                'billing_expr': 'img_o > 0 ? tier("split", p * 0.5 + img * 0.5 + c * 3 + img_o * 60) : tier("fallback", p * 0.5 + img * 0.5 + c * 60)',
+            },
+            {
+                'model_name': 'gemini-nano-banana-3',
+                'billing_mode': 'tiered_expr',
+                'billing_expr': 'img_o > 0 ? tier("split", p * 1.5 + img * 1.5 + c * 7.5 + img_o * 30) : tier("fallback", p * 1.5 + img * 1.5 + c * 30)',
+            },
+            {
+                'model_name': 'img-no-extras',
+                'billing_mode': 'tiered_expr',
+                'billing_expr': 'img_o > 0 ? tier("split", p * 1 + c * 2 + img_o * 10) : tier("fallback", p * 1 + c * 10)',
+            },
+        ]
+        rows = fetch(data)
+        lines = b.format_prices(rows)
+        self.assertIn('gemini-3.1-flash-image', lines)
+        self.assertEqual(lines[lines.index('gemini-3.1-flash-image') + 1],
+                         '  0.5 / 3; img_o: 60 (fallback: 0.5 / 60) $')
+        self.assertEqual(lines[lines.index('gemini-nano-banana-3') + 1],
+                         '  1.5 / 7.5; img_o: 30 (fallback: 1.5 / 30) $')
+        self.assertEqual(lines[lines.index('img-no-extras') + 1],
+                         '  1 / 2; img_o: 10 (fallback: 1 / 10)')
+        self.assertEqual([line for line in lines if line.startswith('$')],
+                         ['$ Базовые ставки текста; доп. компоненты не показаны.'])
+
+    def test_image_output_split_unsafe_fail_closed(self):
+        for expr in (
+            'img_o > 0 ? tier("split", p * 0.5 + c * 3) : tier("fallback", p * 0.5 + c * 60)',
+            'img_o > 0 ? tier("split", p * 0.5 + c * 3 + img_o * 60) : tier("fallback", p * 0.5 + c * 60 + img_o * 60)',
+            'img_o >= 0 ? tier("split", p * 0.5 + c * 3 + img_o * 60) : tier("fallback", p * 0.5 + c * 60)',
+            'img_o > 1 ? tier("split", p * 0.5 + c * 3 + img_o * 60) : tier("fallback", p * 0.5 + c * 60)',
+            'img_o > 0 ? tier("split", p * 0.5 + c * 3 + img_o * 60) : fixed(1)',
+        ):
+            with self.subTest(expr=expr):
+                rows = fetch([{'model_name': 'bad-img', 'billing_expr': expr, 'quota_type': 1, 'model_price': 99}])
+                self.assertEqual(b.format_prices(rows)[-2:], ['bad-img', '  формула тарифа не поддерживается'])
+
     def test_command_inherits_internal_url_from_config_yaml(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:

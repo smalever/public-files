@@ -3,8 +3,8 @@
   "plugins": [
     {
       "name": "billing-balance",
-      "version": "3.3.0",
-      "changes": "Автоподхват адреса New API из config.yaml (providers.newapi.api, model.base_url) и NEWAPI_BASE_URL с BILLING_BASE_URL как override; HTTP разрешён только для внутренних хостов/IP."
+      "version": "3.3.1",
+      "changes": "Поддержка тернарных формул раздельного тарифа вывода изображений img_o > 0 ? tier(...) : tier(...) (например, gemini-3.1-flash-image и gemini-nano-banana-3) с fail-closed проверками."
     },
     {
       "name": "quiet-session-reset",

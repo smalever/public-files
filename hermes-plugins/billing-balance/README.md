@@ -2,7 +2,7 @@
 
 Hermes `/balance` command for a New API user wallet, without an LLM call. Output is in Russian and assumes the server's quota conversion represents USD.
 
-Optional prices recognize a sum of `field * nonnegative number` terms, either bare or inside one `tier("name", ...)`, and two-branch `len <= N ? tier("low", ...) : tier("high", ...)` formulas with one sum per branch. Each sum must include `p` and `c` and may include `cr`, `cc`, `cc1h`, `cc12h`, `img`, `img_cr`, `img_o`, and `ai`, with each field appearing at most once. Both branches are shown (`len ≤ N` and `> N`), using the literal threshold, not the tier names. A `$` marks rates with other components in either branch: only base text rates are displayed, even when both rates are zero. The command does not estimate the full charge or assume units for other components.
+Optional prices recognize a sum of `field * nonnegative number` terms, either bare or inside one `tier("name", ...)`, two-branch `len <= N ? tier("low", ...) : tier("high", ...)` formulas with one sum per branch, and `img_o > 0 ? tier("split", ...) : tier("fallback", ...)` image-output split formulas (where `split` includes `img_o` and `fallback` omits it). Each sum must include `p` and `c` and may include `cr`, `cc`, `cc1h`, `cc12h`, `img`, `img_cr`, `img_o`, and `ai`, with each field appearing at most once. Both branches of `len <= N` are shown (`len ≤ N` and `> N`), using the literal threshold, not the tier names. For `img_o > 0`, text rates, `img_o`, and fallback rates are shown. A `$` marks rates with other components in either branch: only base text rates (and `img_o` for split formulas) are displayed, even when both rates are zero. The command does not estimate the full charge or assume units for other components.
 
 `fixed(number)`, optionally wrapped in one tier, and fixed `quota_type=1` model prices are also supported. The parser recognizes complete expressions without evaluating them. Formulas are limited to 1,024 characters; tier labels to 1–64 ASCII letters, digits, spaces, underscores, dots or hyphens; threshold literals to nine decimal digits without leading zeros; and fee literals to 64 characters with a stored decimal exponent between −64 and 64. Unsupported formulas are reported separately from missing prices and never fall back to a different fee. Verify pricing semantics with your provider.
 
@@ -22,6 +22,7 @@ Run `python -m unittest discover -s . -p 'test*.py' -v` from this directory. Tes
 
 ## Changelog
 
+- 3.3.1: Support `img_o > 0 ? tier("split", ...) : tier("fallback", ...)` image-output split formulas (displaying text rates, `img_o`, and fallback rates, failing closed if `img_o` is missing in `split` or present in `fallback`).
 - 3.2.2: Display both branches of supported `len <= N` formulas; recognize `ai`, `img_o`, and `cc12h`, with a shared legend for base text rates; bound fixed-price parsing and formatting.
 - 3.2.1: Show base token rates for supported additive formulas with cache or image components; distinguish unsupported formulas from missing prices.
 - 3.2.0: Initial public release; require an explicit HTTPS origin, disable redirects and make pricing opt-in.
